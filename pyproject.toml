@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dosbox-voice"
+version = "0.1.0"
+description = "Local push-to-talk voice input companion for DOSBox-family emulators"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "faster-whisper>=1.1,<2",
+    "keyboard>=0.13.5,<1",
+    "numpy>=1.26,<3",
+    "sounddevice>=0.5,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[project.scripts]
+dosbox-voice = "dosbox_voice.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dosbox_voice*"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
