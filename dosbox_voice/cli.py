@@ -21,6 +21,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=Path, help="Path to a TOML configuration file")
     parser.add_argument(
+        "--console",
+        action="store_true",
+        help="Run in the console instead of the default system tray UI",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Transcribe and display actions without injecting keyboard input",
@@ -93,9 +98,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    from dosbox_voice.tray import TrayError, run_tray
+
     try:
-        VoiceApp(config).run()
-    except (HotkeyError, InjectionError, TranscriptionError) as exc:
+        if args.console:
+            VoiceApp(config).run()
+        else:
+            run_tray(config, loaded.path, force_dry_run=args.dry_run)
+    except (HotkeyError, InjectionError, TranscriptionError, TrayError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     return 0

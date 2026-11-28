@@ -1,0 +1,547 @@
+from __future__ import annotations
+
+import sys
+import tkinter as tk
+from dataclasses import fields
+from pathlib import Path
+from tkinter import messagebox, ttk
+from typing import Any
+
+from dosbox_voice.app import SpeechPreview
+from dosbox_voice.configuration import AppConfig
+from dosbox_voice.mapping import describe_actions
+
+
+PAGES = {
+    "hotkey": ("Push to talk", "Your shortcut to voice input", "Hold a key to record. Release it to transcribe."),
+    "audio": ("Microphone", "Make yourself heard", "Choose your input device and tune recording quality."),
+    "transcription": ("Speech model", "Local speech recognition", "Balance accuracy and speed. Your audio stays on this device."),
+    "target": ("Applications", "Choose where voice input goes", "Only explicitly allowed applications can receive keyboard input."),
+    "injection": ("Typing", "Control the final keystrokes", "Fine-tune how recognized text reaches your application."),
+    "phrases": ("Phrase shortcuts", "Say less. Do more.", "Map spoken phrases to text or keys."),
+    "test": ("Test", "Test your setup", "Speech preview and a guarded Notepad test."),
+    "activity": ("Activity", "See what is happening", "Recording, recognized speech, and runtime diagnostics in one place."),
+}
+
+FIELD_COPY = {
+    ("hotkey", "combination"): ("Recording shortcut", "Use a key such as f1, or a combination such as ctrl+alt+space."),
+    ("hotkey", "suppress"): ("Keep the shortcut out of the game", "Block the shortcut's normal key event. Supports a single key only."),
+    ("audio", "device"): ("Input device", "Leave blank for the Windows default. Otherwise enter a device name or number."),
+    ("audio", "sample_rate"): ("Sample rate (Hz)", "16,000 Hz is recommended for speech recognition."),
+    ("audio", "minimum_seconds"): ("Minimum recording (seconds)", "Clips shorter than this are discarded. Default: 0.15."),
+    ("transcription", "model"): ("Whisper model", "tiny.en is fast and English-only. Larger models trade speed for accuracy."),
+    ("transcription", "device"): ("Processing device", "Use cpu for compatibility, or cuda with a supported NVIDIA GPU."),
+    ("transcription", "compute_type"): ("Compute precision", "int8 is recommended for CPU. GPU options depend on your hardware."),
+    ("transcription", "language"): ("Recognition language", "Use a language code such as en. Leave blank to detect automatically."),
+    ("transcription", "beam_size"): ("Decoding beam size", "1 favors speed. Higher values explore more possible transcriptions."),
+    ("transcription", "vad_filter"): ("Filter non-speech audio", "Usually unnecessary: push to talk already limits the recording."),
+    ("target", "allowed_executables"): ("Allowed executable filenames", "One executable filename per line. Exact filenames only; no wildcards or partial matches."),
+    ("injection", "press_enter"): ("Submit after typing", "Append Enter unless the command already ends with an Enter key."),
+    ("injection", "character_delay_ms"): ("Delay between characters (ms)", "Increase this if your emulator misses keystrokes. Default: 12."),
+    ("injection", "dry_run"): ("Preview without typing", "Recognize speech and show the result without sending keyboard input."),
+}
+
+SUGGESTIONS = {
+    ("hotkey", "combination"): ("f1", "f9", "ctrl+alt+space"),
+    ("transcription", "model"): ("tiny.en", "base.en", "small.en", "tiny", "base", "small"),
+    ("transcription", "device"): ("cpu", "cuda", "auto"),
+    ("transcription", "compute_type"): ("int8", "float16", "float32", "int8_float16"),
+    ("transcription", "language"): ("en", "es", "fr", "de", ""),
+}
+
+
+def desktop_work_area(root: tk.Tk) -> tuple[int, int, int, int]:
+    if sys.platform != "win32":
+        return (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
+    import ctypes
+    from ctypes import wintypes
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD), ("monitor", wintypes.RECT),
+            ("work", wintypes.RECT), ("flags", wintypes.DWORD),
+        ]
+
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user.MonitorFromWindow.restype = wintypes.HANDLE
+    user.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MonitorInfo)]
+    user.GetMonitorInfoW.restype = wintypes.BOOL
+    monitor = user.MonitorFromWindow(root.winfo_id(), 2)
+    info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+    if not user.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    rect = info.work
+    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+class SettingsView:
+    """Presentation only; runtime and persistence remain owned by the tray."""
+
+    def __init__(self, root: tk.Tk, config: AppConfig, path: Path, *, force_dry_run: bool) -> None:
+        self.root = root
+        self.variables: dict[tuple[str, str], Any] = {}
+        self.controls: dict[tuple[str, str], tk.Widget] = {}
+        self.pages: dict[str, ttk.Frame] = {}
+        self.navigation: dict[str, ttk.Button] = {}
+        self._baseline: tuple[Any, ...] | None = None
+        self._configure_style()
+        root.configure(background="#f4f6fa")
+        left, top, available_width, available_height = desktop_work_area(root)
+        width, height = min(820, available_width - 48), min(560, available_height - 96)
+        root.geometry(
+            f"{width}x{height}+{left + (available_width - width) // 2}"
+            f"+{top + (available_height - height) // 2}"
+        )
+        root.minsize(min(700, width), min(480, height))
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(1, weight=1)
+
+        rail = ttk.Frame(root, style="Rail.TFrame", padding=(16, 14), width=180)
+        rail.grid(row=0, column=0, rowspan=3, sticky="nsew")
+        rail.pack_propagate(False)
+        ttk.Label(rail, text="DOSBOX\nVOICE", style="Brand.TLabel").pack(anchor="w")
+        ttk.Label(rail, text="Local voice. Native input.", style="RailMuted.TLabel").pack(
+            anchor="w", pady=(6, 10),
+        )
+        nav = ttk.Frame(rail, style="Rail.TFrame")
+        nav.pack(fill="x")
+        ttk.Label(
+            rail, text="LOCAL SPEECH ONLY\nNo cloud processing.",
+            style="RailMuted.TLabel", justify="left", wraplength=148,
+        ).pack(side="bottom", anchor="w", pady=(12, 0))
+
+        header = ttk.Frame(root, padding=(20, 12), style="Surface.TFrame")
+        header.grid(row=0, column=1, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        self.status = tk.StringVar(value="Starting")
+        self.status_label = ttk.Label(header, textvariable=self.status, style="Status.TLabel")
+        self.status_label.grid(row=0, column=0, sticky="w")
+        self.mode = ttk.Label(header, style="Muted.TLabel")
+        self.mode.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        header.bind("<Configure>", lambda event: self.mode.configure(wraplength=max(180, event.width - 40)))
+        self.pause_button = ttk.Button(header, text="Pause", name="pause", style="Secondary.TButton")
+        self.pause_button.grid(row=0, column=1, padx=(12, 8))
+        ttk.Button(
+            header, text="Hide to tray", command=root.withdraw, style="Secondary.TButton",
+        ).grid(row=0, column=2)
+
+        self.notebook = ttk.Notebook(root, style="Pages.TNotebook", takefocus=False)
+        self.notebook.grid(row=1, column=1, sticky="nsew")
+        for section, (name, title, subtitle) in PAGES.items():
+            page = ttk.Frame(self.notebook, style="Page.TFrame", padding=(20, 16))
+            self.notebook.add(page, text=name)
+            self.pages[section] = page
+            button = ttk.Button(
+                nav, text=name, style="Nav.TButton", command=lambda key=section: self.select(key),
+            )
+            button.pack(fill="x", pady=2)
+            self.navigation[section] = button
+            heading = ttk.Label(page, text=title, style="Title.TLabel", wraplength=560)
+            heading.pack(anchor="w", fill="x")
+            description = ttk.Label(page, text=subtitle, style="Subtitle.TLabel", wraplength=560)
+            description.pack(
+                anchor="w", fill="x", pady=(6, 14),
+            )
+            page.bind("<Configure>", lambda event, labels=(heading, description): [
+                label.configure(wraplength=max(180, event.width - 40)) for label in labels
+            ])
+            if section in ("phrases", "activity", "test"):
+                continue
+            card = self._scrolling_card(page)
+            section_config = getattr(config, section)
+            for row, field in enumerate(fields(section_config)):
+                self._field(card, section, field.name, getattr(section_config, field.name), row)
+            if section == "transcription":
+                preparation = ttk.Frame(card, style="Card.TFrame", padding=(20, 16))
+                preparation.grid(row=len(fields(section_config)), column=0, sticky="ew")
+                ttk.Label(preparation, text="Model setup", style="Field.TLabel").pack(anchor="w")
+                preparation_help = ttk.Label(
+                    preparation,
+                    text="Save a changed profile first. Preparation downloads and verifies the "
+                    "saved model, then restarts voice input. No automatic runtime downloads.",
+                    style="Help.TLabel", wraplength=500,
+                )
+                preparation_help.pack(anchor="w", fill="x", pady=(6, 12))
+                preparation.bind("<Configure>", lambda event: preparation_help.configure(
+                    wraplength=max(180, event.width - 40),
+                ))
+                self.prepare_button = ttk.Button(
+                    preparation, text="Prepare saved model", name="prepare",
+                    style="Secondary.TButton",
+                )
+                self.prepare_button.pack(anchor="w")
+
+        phrase_page = self.pages["phrases"]
+        syntax = ttk.Frame(phrase_page, style="Page.TFrame")
+        syntax.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            syntax, text='"look" = "look<ENTER>"',
+            style="Subtitle.TLabel",
+        ).pack(side="left")
+        ttk.Button(
+            syntax, text="Syntax help", style="Secondary.TButton",
+            command=lambda: messagebox.showinfo(
+                "Phrase shortcut syntax",
+                'Enter TOML entries such as:\n"look around" = "look<ENTER>"\n\n'
+                "Supports literal text, <ENTER>, <CTRL+s>, and named keys.\n"
+                "Speech without a matching phrase is typed normally.", parent=root,
+            ),
+        ).pack(side="right")
+        self.phrases = self._text_editor(phrase_page, name="phrases", height=10)
+        self.log = self._text_editor(self.pages["activity"], name="activity", height=10, read_only=True)
+
+        test_page = self.pages["test"]
+        toolbar = ttk.Frame(test_page, style="Page.TFrame")
+        toolbar.pack(fill="x", pady=(0, 12))
+        self.record_test_button = ttk.Button(toolbar, text="Record test", style="Primary.TButton")
+        self.stop_test_button = ttk.Button(toolbar, text="Stop", style="Secondary.TButton")
+        self.send_test_button = ttk.Button(toolbar, text="Send to Notepad", style="Secondary.TButton")
+        self.cancel_send_button = ttk.Button(toolbar, text="Cancel send", style="Secondary.TButton")
+        test_buttons = (
+            self.record_test_button, self.stop_test_button,
+            self.send_test_button, self.cancel_send_button,
+        )
+        for index, button in enumerate(test_buttons):
+            button.grid(row=index // 2, column=index % 2, sticky="w", padx=(0, 8), pady=(0, 6))
+
+        def arrange_test_buttons(event: tk.Event) -> None:
+            columns = 4 if sum(button.winfo_reqwidth() + 8 for button in test_buttons) <= event.width else 2
+            for index, button in enumerate(test_buttons):
+                button.grid_configure(row=index // columns, column=index % columns)
+
+        toolbar.bind("<Configure>", arrange_test_buttons)
+        self.test_output = self._text_editor(
+            test_page, name="test_preview", height=8, read_only=True, font=("Segoe UI", 10),
+        )
+        self.test_output.tag_configure("error", foreground="#a82a2a")
+        self.test_output.tag_configure("success", foreground="#176244")
+        self._test_display: tuple[Any, ...] | None = None
+
+        footer = ttk.Frame(root, style="Surface.TFrame", padding=(20, 12))
+        footer.grid(row=2, column=1, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        self.feedback = tk.StringVar(value="All changes saved")
+        self.feedback_label = ttk.Label(footer, textvariable=self.feedback, style="Muted.TLabel")
+        self.feedback_label.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.reload_button = ttk.Button(
+            footer, text="Reload settings", name="reload", style="Secondary.TButton",
+        )
+        self.reload_button.grid(row=1, column=1, sticky="se", padx=(12, 10), pady=(8, 0))
+        self.save_button = ttk.Button(
+            footer, text="Save changes", name="save", style="Primary.TButton",
+        )
+        self.save_button.grid(row=1, column=2, sticky="se", pady=(8, 0))
+        path_button = ttk.Button(
+            footer, text="Settings file...", style="Path.TButton",
+            command=lambda: messagebox.showinfo("Settings file", str(path), parent=root),
+        )
+        path_button.grid(row=1, column=0, sticky="sw", pady=(8, 0))
+
+        for variable in self.variables.values():
+            variable.trace_add("write", self._update_dirty)
+        self.phrases.bind("<<Modified>>", self._text_modified)
+        self.notebook.bind("<<NotebookTabChanged>>", self._sync_navigation)
+        self.select("hotkey")
+        self.update_runtime("Starting", paused=False, dry_run=config.injection.dry_run, forced=force_dry_run)
+
+    def _configure_style(self) -> None:
+        style = ttk.Style(self.root)
+        style.theme_use("vista")
+        # Keep branded actions and navigation, but use Windows elements for form controls.
+        style.element_create("Accent.Button.border", "from", "clam", "Button.border")
+        branded_button = [
+            ("Accent.Button.border", {"sticky": "nswe", "border": "1", "children": [
+                ("Button.focus", {"sticky": "nswe", "children": [
+                    ("Button.padding", {"sticky": "nswe", "children": [
+                        ("Button.label", {"sticky": "nswe"}),
+                    ]}),
+                ]}),
+            ]}),
+        ]
+        for name in ("Primary.TButton", "Nav.TButton", "Path.TButton"):
+            style.layout(name, branded_button)
+        style.configure(".", font=("Segoe UI", 10), foreground="#182230", background="#f4f6fa")
+        style.configure("Page.TFrame", background="#f4f6fa")
+        style.configure("Surface.TFrame", background="#ffffff")
+        style.configure("Card.TFrame", background="#ffffff")
+        style.configure("Rail.TFrame", background="#172233")
+        style.configure("Brand.TLabel", font=("Segoe UI", 15, "bold"), background="#172233", foreground="#ffffff")
+        style.configure("RailMuted.TLabel", background="#172233", foreground="#b3bfd0", font=("Segoe UI", 9))
+        style.configure("Title.TLabel", font=("Segoe UI", 17, "bold"), background="#f4f6fa")
+        style.configure("Subtitle.TLabel", foreground="#526174", background="#f4f6fa")
+        style.configure("Field.TLabel", font=("Segoe UI", 10, "bold"), background="#ffffff")
+        style.configure("Help.TLabel", background="#ffffff", foreground="#526174", font=("Segoe UI", 9))
+        style.configure("Muted.TLabel", background="#ffffff", foreground="#526174")
+        style.configure("Warning.TLabel", background="#ffffff", foreground="#825500")
+        style.configure("Error.TLabel", background="#ffffff", foreground="#a82a2a")
+        style.configure("LiveMode.TLabel", background="#ffffff", foreground="#176244")
+        style.configure("PreviewMode.TLabel", background="#ffffff", foreground="#825500")
+        style.configure("Path.TButton", background="#ffffff", foreground="#526174",
+                        font=("Segoe UI", 8), padding=0, borderwidth=0)
+        style.map("Path.TButton", background=[("active", "#ffffff")], foreground=[("active", "#2563eb")])
+        style.configure("Status.TLabel", background="#eaf1fc", foreground="#2458a0", padding=(12, 6), font=("Segoe UI", 10, "bold"))
+        style.configure("TEntry", padding=(8, 6), fieldbackground="#ffffff")
+        style.configure("TCombobox", padding=(8, 6), fieldbackground="#ffffff")
+        style.configure("Card.TCheckbutton", background="#ffffff", padding=(4, 4))
+        style.configure("Primary.TButton", background="#2563eb", foreground="#ffffff",
+                        padding=(14, 8), borderwidth=1, bordercolor="#2563eb")
+        style.map("Primary.TButton", background=[("disabled", "#dce4f0"), ("pressed", "#1e40af"), ("active", "#1d4ed8")],
+                  foreground=[("disabled", "#66758b")],
+                  bordercolor=[("disabled", "#dce4f0"), ("focus", "#122e63")])
+        style.configure("Secondary.TButton", padding=(12, 8))
+        style.map("Secondary.TButton", foreground=[("disabled", "#66758b")])
+        style.configure("Nav.TButton", background="#172233", foreground="#b3bfd0", anchor="w",
+                        font=("Segoe UI", 9), padding=(8, 3), borderwidth=1, bordercolor="#172233")
+        style.map("Nav.TButton", background=[("pressed", "#354f74"), ("active", "#26364d")],
+                  foreground=[("active", "#ffffff")], bordercolor=[("focus", "#8cb4ed")])
+        style.configure("Selected.Nav.TButton", background="#2b4161", foreground="#ffffff")
+        style.map("Selected.Nav.TButton", background=[("active", "#354f74")],
+                  foreground=[("active", "#ffffff")],
+                  bordercolor=[("focus", "#8cb4ed"), ("!focus", "#2b4161")])
+        style.layout("Pages.TNotebook.Tab", [])
+        style.configure("Pages.TNotebook", borderwidth=0, background="#f4f6fa",
+                        bordercolor="#f4f6fa", lightcolor="#f4f6fa", darkcolor="#f4f6fa")
+        style.configure("Card.TSeparator", background="#e8edf4")
+
+    def _scrolling_card(self, page: ttk.Frame) -> ttk.Frame:
+        container = ttk.Frame(page, style="Page.TFrame")
+        container.pack(fill="both", expand=True)
+        canvas = tk.Canvas(container, background="#f4f6fa", highlightthickness=0, borderwidth=0)
+        scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        canvas.pack(side="left", fill="both", expand=True)
+
+        def update_scrollbar(first: str, last: str) -> None:
+            scrollbar.set(first, last)
+            if float(last) - float(first) >= 1:
+                scrollbar.pack_forget()
+            else:
+                scrollbar.pack(side="right", fill="y", before=canvas)
+
+        canvas.configure(yscrollcommand=update_scrollbar)
+        card = ttk.Frame(canvas, style="Card.TFrame")
+        card.columnconfigure(0, weight=1)
+        window = canvas.create_window((0, 0), window=card, anchor="nw")
+        card.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+
+        def scroll(event: tk.Event) -> str | None:
+            if card.winfo_reqheight() > canvas.winfo_height():
+                canvas.yview_scroll(-int(event.delta / 120), "units")
+                return "break"
+            return None
+
+        # The toplevel binding receives wheel events from descendants; scope to this card.
+        def scoped_scroll(event: tk.Event) -> str | None:
+            if str(event.widget).startswith(str(canvas)):
+                return scroll(event)
+            return None
+
+        self.root.bind("<MouseWheel>", scoped_scroll, add="+")
+        return card
+
+    def _field(self, card: ttk.Frame, section: str, key: str, value: Any, row: int) -> None:
+        item = ttk.Frame(card, style="Card.TFrame", padding=(16, 12))
+        item.grid(row=row, column=0, sticky="ew")
+        item.columnconfigure(0, weight=1)
+        label, help_text = FIELD_COPY[(section, key)]
+        title_label = ttk.Label(item, text=label, style="Field.TLabel")
+        title_label.grid(row=0, column=0, sticky="w")
+        title_width = title_label.winfo_reqwidth()
+        help_label = ttk.Label(item, text=help_text, style="Help.TLabel", wraplength=310)
+        help_label.grid(row=1, column=0, sticky="w", pady=(5, 0), padx=(0, 22))
+        if isinstance(value, tuple):
+            widget = self._text_editor(
+                item, name=key, height=7, font=("Segoe UI", 10), wrap="none", grid_row=2,
+            )
+            widget.bind("<<Modified>>", self._text_modified)
+        elif isinstance(value, bool):
+            variable = tk.BooleanVar(value=value)
+            widget = ttk.Checkbutton(item, text="Enabled", variable=variable, style="Card.TCheckbutton")
+        else:
+            variable = tk.StringVar(value="" if value is None else value)
+            if (section, key) in SUGGESTIONS:
+                widget = ttk.Combobox(item, textvariable=variable, values=SUGGESTIONS[(section, key)], width=23)
+            else:
+                widget = ttk.Entry(item, textvariable=variable, width=25)
+        placement = widget.master if isinstance(widget, tk.Text) else widget
+        if not isinstance(widget, tk.Text):
+            placement.grid(row=0, column=1, rowspan=2, sticky="ew", padx=(8, 0))
+        def arrange(event: tk.Event) -> None:
+            stacked = isinstance(widget, tk.Text) or event.width < widget.winfo_reqwidth() + title_width + 64
+            title_label.grid_configure(columnspan=2 if stacked else 1)
+            help_label.grid_configure(columnspan=2 if stacked else 1, padx=(0, 0 if stacked else 22))
+            placement.grid_configure(
+                row=2 if stacked else 0, column=0 if stacked else 1,
+                columnspan=2 if stacked else 1, rowspan=1 if stacked else 2,
+                padx=(0, 0) if stacked else (8, 0), pady=(10, 0) if stacked else (0, 0),
+            )
+            wrap = max(140, event.width - (32 if stacked else widget.winfo_reqwidth() + 64))
+            title_label.configure(wraplength=wrap)
+            help_label.configure(wraplength=wrap)
+
+        item.bind("<Configure>", arrange)
+        if not isinstance(widget, tk.Text):
+            self.variables[(section, key)] = variable
+        self.controls[(section, key)] = widget
+        if isinstance(widget, tk.Text):
+            self.set_value(section, key, value)
+        if row:
+            ttk.Separator(card, style="Card.TSeparator").grid(row=row, column=0, sticky="new", padx=20)
+
+    def _text_editor(
+        self, parent: ttk.Frame, *, name: str, height: int,
+        read_only: bool = False, font: tuple[str, int] = ("Consolas", 10),
+        wrap: str = "word", grid_row: int | None = None,
+    ) -> tk.Text:
+        frame = ttk.Frame(parent, style="Card.TFrame", padding=1)
+        if grid_row is None:
+            frame.pack(fill="both", expand=True)
+        else:
+            frame.grid(row=grid_row, column=0, columnspan=2, sticky="ew")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        scrollbar = ttk.Scrollbar(frame)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        editor = tk.Text(
+            frame, name=name, height=height, wrap=wrap, font=font,
+            background="#f5f7fa" if read_only else "#ffffff",
+            foreground="#25364c", insertbackground="#2563eb",
+            selectbackground="#dbeafe", selectforeground="#182230", padx=12, pady=10,
+            relief="flat", highlightthickness=1, highlightbackground="#c8d2df",
+            highlightcolor="#2563eb", yscrollcommand=scrollbar.set, undo=not read_only,
+            state="disabled" if read_only else "normal", cursor="arrow" if read_only else "xterm",
+            takefocus=True,
+        )
+        scrollbar.configure(command=editor.yview)
+        editor.grid(row=0, column=0, sticky="nsew")
+        if wrap == "none":
+            horizontal = ttk.Scrollbar(frame, orient="horizontal", command=editor.xview)
+            horizontal.grid(row=1, column=0, sticky="ew")
+            editor.configure(xscrollcommand=horizontal.set)
+        return editor
+
+    def get_value(self, section: str, key: str) -> Any:
+        control = self.controls[(section, key)]
+        if isinstance(control, tk.Text):
+            return control.get("1.0", "end-1c")
+        return self.variables[(section, key)].get()
+
+    def set_value(self, section: str, key: str, value: Any) -> None:
+        control = self.controls[(section, key)]
+        if isinstance(control, tk.Text):
+            control.delete("1.0", "end")
+            control.insert("1.0", "\n".join(value))
+            control.edit_modified(False)
+            control.edit_reset()
+        else:
+            self.variables[(section, key)].set("" if value is None else value)
+
+    def select(self, section: str) -> None:
+        self.notebook.select(self.pages[section])
+        self._sync_navigation()
+
+    def _sync_navigation(self, event: tk.Event | None = None) -> None:
+        for key, button in self.navigation.items():
+            button.configure(style=(
+                "Selected.Nav.TButton" if self.notebook.select() == str(self.pages[key]) else "Nav.TButton"
+            ))
+
+    def _snapshot(self) -> tuple[Any, ...]:
+        return tuple(self.get_value(*key) for key in self.controls) + (self.phrases.get("1.0", "end-1c"),)
+
+    @property
+    def dirty(self) -> bool:
+        return self._baseline is not None and self._snapshot() != self._baseline
+
+    def _update_dirty(self, *args: Any) -> None:
+        self.feedback.set("Unsaved changes" if self.dirty else "All changes saved")
+        self.feedback_label.configure(style="Warning.TLabel" if self.dirty else "Muted.TLabel")
+
+    def _text_modified(self, event: tk.Event) -> None:
+        editor = event.widget
+        if isinstance(editor, tk.Text) and editor.edit_modified():
+            editor.edit_modified(False)
+            self._update_dirty()
+
+    def mark_saved(self, *, applied: bool = False) -> None:
+        self._baseline = self._snapshot()
+        self.phrases.edit_modified(False)
+        self.phrases.edit_reset()
+        for control in self.controls.values():
+            if isinstance(control, tk.Text):
+                control.edit_modified(False)
+                control.edit_reset()
+        self.feedback.set("Saved. Restarting voice input..." if applied else "All changes saved")
+        self.feedback_label.configure(style="Muted.TLabel")
+
+    def save_failed(self) -> None:
+        self.feedback.set("Settings not saved. Review the error before saving.")
+        self.feedback_label.configure(style="Error.TLabel")
+
+    def update_test(
+        self, config: AppConfig, *, state: str, message: str, preview: SpeechPreview | None,
+        ready: bool, pending_send: bool,
+    ) -> None:
+        busy = state in ("recording", "transcribing", "countdown", "sending")
+        self.record_test_button.state(["!disabled"] if ready and not busy else ["disabled"])
+        self.stop_test_button.state(["!disabled"] if ready and state == "recording" else ["disabled"])
+        can_send = ready and preview is not None and bool(preview.actions) and not config.injection.dry_run
+        self.send_test_button.state(["!disabled"] if can_send and not busy else ["disabled"])
+        self.cancel_send_button.state(["!disabled"] if pending_send else ["disabled"])
+        signature = (config, state, message, preview)
+        if signature == self._test_display:
+            return
+        self._test_display = signature
+        text = (
+            f"{message}\n\n"
+            f"Saved profile: {config.transcription.model} / {config.transcription.device} / "
+            f"{config.transcription.compute_type}\n"
+            f"Microphone: {config.audio.device if config.audio.device is not None else 'Windows default'}"
+            f" / {config.audio.sample_rate} Hz  |  Hotkey: {config.hotkey.combination}\n"
+            f"Decoding: beam {config.transcription.beam_size} / "
+            f"VAD {'on' if config.transcription.vad_filter else 'off'} / "
+            f"language {config.transcription.language or 'auto'}\n\n"
+        )
+        if preview is not None:
+            text += (
+                f"Recognized text:\n{preview.text or '(No speech recognized)'}\n\n"
+                f"Recording: {preview.recording_seconds:.2f} s"
+                f"  |  Transcription: {preview.transcription_seconds * 1000:.0f} ms\n"
+                f"Phrase mapping: {preview.matched_phrase or '(Free-form dictation)'}\n"
+                f"Proposed keystrokes:\n{describe_actions(preview.actions) if preview.actions else '(Nothing to send)'}\n\n"
+            )
+        text += "Use Record/Stop or hold the hotkey. Save settings changes before testing.\n\n"
+        text += (
+            "Notepad sending is disabled in dry-run mode. Disable Preview without typing "
+            "in Typing, save, and launch without --dry-run to test injection."
+            if config.injection.dry_run else
+            "Send to Notepad gives you 3 seconds to focus its edit area. "
+            "The displayed sequence (including shortcuts) is sent only if foreground "
+            "Notepad is in the saved allowlist. You can cancel during the countdown."
+        )
+        self.test_output.configure(state="normal")
+        self.test_output.delete("1.0", "end")
+        self.test_output.insert("1.0", text)
+        if state in ("error", "result", "sent"):
+            self.test_output.tag_add(
+                "error" if state == "error" else "success", "1.0", f"1.0 + {len(message)} chars",
+            )
+        self.test_output.configure(state="disabled")
+
+    def update_runtime(self, status: str, *, paused: bool, dry_run: bool, forced: bool, testing: bool = False) -> None:
+        self.status.set(status)
+        colors = {
+            "Ready": ("#e5f5ed", "#176244"),
+            "Paused": ("#fff2d9", "#825500"),
+            "Error": ("#fdeceb", "#a82a2a"),
+        }
+        background, foreground = colors.get(status, ("#eaf1fc", "#2458a0"))
+        ttk.Style(self.root).configure("Status.TLabel", background=background, foreground=foreground)
+        self.pause_button.configure(text="Resume" if paused else "Pause")
+        self.mode.configure(style="PreviewMode.TLabel" if testing or dry_run else "LiveMode.TLabel", text=(
+            "TEST  /  No automatic keyboard input" if testing else
+            "DRY RUN  /  Keyboard input disabled for this launch" if forced else
+            "DRY RUN  /  Preview only; no keyboard input" if dry_run else
+            "LIVE  /  Keyboard input enabled for allowed applications"
+        ))
