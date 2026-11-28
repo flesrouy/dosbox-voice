@@ -1,4 +1,5 @@
 from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -108,6 +109,47 @@ def test_runtime_without_matching_marker_refuses_download(tmp_path: Path) -> Non
         manager.load_runtime()
 
     assert download_called is False
+
+
+@pytest.mark.parametrize(
+    ("changes", "matches"),
+    [
+        ({}, True),
+        ({"model": "small.en"}, False),
+        ({"device": "cuda"}, False),
+        ({"compute_type": "float32"}, False),
+        ({"beam_size": 2}, True),
+    ],
+)
+def test_preparation_check_reuses_profile_identity_without_loading(tmp_path, changes, matches):
+    config = TranscriptionConfig()
+    state_path = tmp_path / "state.json"
+    manager = WhisperModelManager(
+        config, state_path=state_path, cache_root=tmp_path / "cache",
+        download_model=lambda *args, **kwargs: str(tmp_path),
+        model_factory=lambda *args, **kwargs: FakeModel(),
+    )
+    manager.prepare(output=lambda _: None)
+
+    def unexpected_load(*args, **kwargs):
+        raise AssertionError("Marker checks must not download or initialize models")
+
+    saved = WhisperModelManager(
+        replace(config, **changes), state_path=state_path, cache_root=tmp_path / "cache",
+        download_model=unexpected_load, model_factory=unexpected_load,
+    )
+    assert saved.has_preparation_marker() is matches
+
+
+@pytest.mark.parametrize("marker", [None, "invalid json", "[]", '{"key": 1}'])
+def test_preparation_check_requires_valid_marker(tmp_path, marker):
+    state_path = tmp_path / "state.json"
+    if marker is not None:
+        state_path.write_text(marker, encoding="utf-8")
+    manager = WhisperModelManager(
+        TranscriptionConfig(), state_path=state_path, cache_root=tmp_path / "cache",
+    )
+    assert not manager.has_preparation_marker()
 
 
 def test_changed_model_invalidates_preparation_marker(tmp_path: Path) -> None:

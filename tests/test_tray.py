@@ -104,6 +104,50 @@ def test_model_preparation_is_explicit_and_restarts_runtime() -> None:
         poll_until(controller, lambda: controller.worker is None)
 
 
+def test_waiting_for_preparation_stops_old_runtime_and_cancels_pending_restart() -> None:
+    cleanup = threading.Event()
+    release = threading.Event()
+    instances = []
+    preparations = []
+
+    class SlowApp(FakeApp):
+        def run(self):
+            instances.append(True)
+            super().run()
+            cleanup.set()
+            release.wait(3)
+
+    controller = RuntimeController(
+        AppConfig(), app_factory=SlowApp,
+        prepare=lambda *args, **kwargs: preparations.append(True),
+    )
+    try:
+        controller.restart(controller.config)
+        poll_until(controller, lambda: controller.status == "Ready")
+        controller.restart(controller.config)
+        updated = replace(
+            controller.config,
+            transcription=replace(controller.config.transcription, model="small.en"),
+        )
+        controller.wait_for_preparation(updated)
+        assert cleanup.wait(1)
+        controller.events.put(("ready", ""))
+        controller.poll()
+        assert controller.status == "Stopping"
+        assert controller.config == updated
+        release.set()
+        poll_until(controller, lambda: controller.worker is None)
+        for _ in range(3):
+            controller.poll()
+        assert controller.status == "Model preparation required"
+        assert instances == [True]
+        assert preparations == []
+    finally:
+        release.set()
+        controller.quit()
+        poll_until(controller, lambda: controller.worker is None)
+
+
 def test_failed_preparation_does_not_start_runtime_and_reports_error() -> None:
     def fail(config, *, output):
         raise RuntimeError("download failed")
@@ -169,7 +213,7 @@ def test_notepad_send_waits_three_seconds_and_uses_latest_preview():
     assert not command.cancelled.is_set()
 
 
-@pytest.mark.parametrize("cancel", ["button", "pause", "leave", "restart"])
+@pytest.mark.parametrize("cancel", ["button", "pause", "leave", "restart", "prepare-required"])
 def test_pending_send_is_cancelled_on_user_or_runtime_changes(cancel):
     controller, _, clock = ready_preview_controller()
     controller.schedule_notepad_send()
@@ -179,6 +223,8 @@ def test_pending_send_is_cancelled_on_user_or_runtime_changes(cancel):
         controller.toggle_pause()
     elif cancel == "leave":
         controller.set_test_mode(False)
+    elif cancel == "prepare-required":
+        controller.wait_for_preparation(controller.config)
     else:
         controller.restart(controller.config)
     clock[0] = 104.0

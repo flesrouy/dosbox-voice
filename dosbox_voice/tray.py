@@ -16,7 +16,7 @@ from dosbox_voice.configuration import AppConfig, ConfigError, parse_config_text
 from dosbox_voice.hotkey import HotkeyError
 from dosbox_voice.mapping import SequenceParseError
 from dosbox_voice.settings import build_settings_text, save_settings
-from dosbox_voice.transcription import prepare_configured_model
+from dosbox_voice.transcription import WhisperModelManager, prepare_configured_model
 
 
 class TrayError(RuntimeError):
@@ -54,6 +54,7 @@ class RuntimeController:
         self._pending: str | None = None
         self._operation: str | None = None
         self._failed = False
+        self._preparation_required = False
         self.quitting = False
 
     @property
@@ -62,10 +63,19 @@ class RuntimeController:
 
     def restart(self, config: AppConfig, *, prepare: bool = False) -> None:
         self.config = config
+        self._preparation_required = False
         self._pending = "prepare" if prepare else "run"
         self.stop_event.set()
         self._clear_preview()
         self.status = "Stopping" if self.worker is not None else "Stopped"
+
+    def wait_for_preparation(self, config: AppConfig) -> None:
+        self.config = config
+        self._pending = None
+        self._preparation_required = True
+        self.stop_event.set()
+        self._clear_preview()
+        self.status = "Stopping" if self.worker is not None else "Model preparation required"
 
     def toggle_pause(self) -> None:
         self.cancel_send()
@@ -104,7 +114,10 @@ class RuntimeController:
             if self._operation == "prepare" and not self._failed and not self.quitting:
                 self._pending = "run"
             self._operation = None
-            self.status = "Error" if self._failed else "Stopped"
+            self.status = (
+                "Model preparation required" if self._preparation_required
+                else "Error" if self._failed else "Stopped"
+            )
         if self.worker is None and self._pending is not None and not self.quitting:
             self._start(self._pending)
         self._poll_preview()
@@ -374,18 +387,34 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             return
         original = text
         persisted = updated
-        controller.restart(effective_config(updated))
-        view.mark_saved(applied=True)
+        view.mark_saved()
+        restart_saved_runtime()
 
     def prepare_model() -> None:
         if controller.preparing:
             return
         if messagebox.askokcancel(
             "Prepare saved model",
+            f"Prepare {persisted.transcription.model!r} "
+            f"({persisted.transcription.device} / {persisted.transcription.compute_type})?\n\n"
             "This stops voice input and downloads/verifies the model from your last saved "
             "settings. Unsaved edits are not used. Continue?", parent=root,
         ):
             controller.restart(effective_config(persisted), prepare=True)
+            if not view.dirty:
+                view.feedback.set("Saved. Preparing model before restarting voice input...")
+
+    def restart_saved_runtime() -> None:
+        if WhisperModelManager(persisted.transcription).has_preparation_marker():
+            controller.restart(effective_config(persisted))
+            if not view.dirty:
+                view.feedback.set("Saved. Restarting voice input...")
+        else:
+            controller.wait_for_preparation(effective_config(persisted))
+            if not view.dirty:
+                view.feedback.set("Saved. Voice input stopped. Prepare saved model to continue.")
+            view.select("transcription")
+            prepare_model()
 
     def quit_app() -> None:
         controller.quit()
@@ -426,6 +455,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
     tray_errors: queue.Queue[str] = queue.Queue()
     tray_failure: str | None = None
     callback_failure: str | None = None
+    startup_pending = True
 
     def callback_failed(exception_type: Any, exception: Exception, tb: Any) -> None:
         nonlocal callback_failure
@@ -448,7 +478,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             tray_errors.put(f"Could not show the system tray icon: {exc}")
 
     def tick() -> None:
-        nonlocal last_status, tray_failure
+        nonlocal last_status, tray_failure, startup_pending
         try:
             tray_failure = tray_errors.get_nowait()
         except queue.Empty:
@@ -457,6 +487,9 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             show_settings()
             messagebox.showerror("DOSBox Voice", tray_failure, parent=root)
             quit_app()
+        if startup_pending and tray_ready.is_set() and not controller.quitting:
+            startup_pending = False
+            restart_saved_runtime()
         while True:
             try:
                 command = commands.get_nowait()
@@ -469,7 +502,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             elif command == "pause":
                 controller.toggle_pause()
             elif command == "restart" and not controller.preparing:
-                controller.restart(effective_config(persisted))
+                restart_saved_runtime()
             elif command == "quit":
                 quit_app()
         messages = controller.poll() if tray_ready.is_set() else []
@@ -507,8 +540,13 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             if tray_ready.is_set():
                 icon.update_menu()
             last_status = status_key
-            if controller.status == "Ready" and not view.dirty:
-                view.feedback.set("All changes saved")
+            if not view.dirty:
+                if controller.status in ("Ready", "Paused"):
+                    view.feedback.set("All changes saved")
+                elif controller.status == "Error":
+                    view.feedback.set("Settings saved. Voice input failed. Review the error in Activity.")
+                elif controller.status == "Model preparation required":
+                    view.feedback.set("Saved. Voice input stopped. Prepare saved model to continue.")
         busy = controller.preparing or controller.quitting
         view.save_button.state(["disabled"] if busy else ["!disabled"])
         view.prepare_button.state(["disabled"] if busy else ["!disabled"])
@@ -528,7 +566,6 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         if not reload_settings():
             raise TrayError("Could not load settings; voice input was not started.")
         icon.run_detached(setup=setup_icon)
-        controller.restart(effective_config(persisted))
         root.after(100, tick)
         root.mainloop()
         if callback_failure is not None:

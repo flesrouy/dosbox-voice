@@ -464,7 +464,7 @@ class SettingsView:
             editor.edit_modified(False)
             self._update_dirty()
 
-    def mark_saved(self, *, applied: bool = False) -> None:
+    def mark_saved(self, *, applied: bool = False, message: str | None = None) -> None:
         self._baseline = self._snapshot()
         self.phrases.edit_modified(False)
         self.phrases.edit_reset()
@@ -472,7 +472,9 @@ class SettingsView:
             if isinstance(control, tk.Text):
                 control.edit_modified(False)
                 control.edit_reset()
-        self.feedback.set("Saved. Restarting voice input..." if applied else "All changes saved")
+        self.feedback.set(message if message is not None else (
+            "Saved. Restarting voice input..." if applied else "All changes saved"
+        ))
         self.feedback_label.configure(style="Muted.TLabel")
 
     def save_failed(self) -> None:
