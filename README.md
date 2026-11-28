@@ -83,8 +83,16 @@ at least one executable is required.
 
 **Activity** shows runtime messages and errors. **Save changes** (or `Ctrl+S`) validates
 the options and mappings, saves to the same configuration file, stops the
-existing runtime, and starts a new one with the saved options. Existing
-comments and unrelated TOML tables are preserved; if the file was edited
+existing runtime, and starts a new one with the saved options. Model
+profiles without a matching preparation marker are saved but not started:
+the app offers to **Prepare saved model** first. Accepting explicitly permits
+downloading/verifying that profile, then restarts voice input only on success.
+Declining leaves the new settings saved and voice input stopped until you
+prepare the model. The previous model and executable allowlist do not remain active.
+Startup and **Restart voice input** offer the same explicit preparation step
+when the saved model profile has no matching marker, rather than attempting
+to start an unprepared model.
+Existing comments and unrelated TOML tables are preserved; if the file was edited
 externally, reload it before saving. Unsaved edits are indicated in the footer;
 reloading asks before discarding them. Long settings pages scroll at smaller
 window sizes. The default window is 820 x 560 pixels, with a narrower sidebar
@@ -119,8 +127,9 @@ transcription already running is allowed to finish, but its input is discarded
 if paused or stopping. Keyboard injection already in progress finishes before
 restart or exit; workers never overlap.
 
-After changing the model, device, or compute type, save first, then choose
-**Prepare saved model** on the Speech model page. This explicitly downloads/verifies the saved profile,
+After changing the model, device, or compute type, save first and accept the
+preparation prompt, or choose **Prepare saved model** on the Speech model page
+later. This explicitly downloads/verifies the saved profile,
 then restarts voice input. The tray remains responsive while loading or
 preparing a model. Quit waits for in-progress model work to finish and for
 runtime resources to close. Startup/model failures appear in the settings

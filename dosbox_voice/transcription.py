@@ -64,7 +64,7 @@ class WhisperModelManager:
     def prepare(self, output: Callable[[str], None] = print) -> PreparedModel:
         output(f"Configured model: {self._config.model!r}")
         output(f"Model cache: {self.cache_root}")
-        state_matches = self._read_state_key() == self._state_key()
+        state_matches = self.has_preparation_marker()
 
         if state_matches:
             output("Existing preparation marker matches; verifying cached model locally...")
@@ -106,8 +106,12 @@ class WhisperModelManager:
             True,
         )
 
+    def has_preparation_marker(self) -> bool:
+        """Check the saved profile marker without loading or downloading a model."""
+        return self._read_state_key() == self._state_key()
+
     def load_runtime(self) -> tuple[Path, Any]:
-        if self._read_state_key() != self._state_key():
+        if not self.has_preparation_marker():
             raise TranscriptionError(
                 f"Model {self._config.model!r} is not prepared for the current "
                 "model/device/compute configuration. Run "

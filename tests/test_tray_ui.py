@@ -237,6 +237,7 @@ def test_real_tray_and_settings_window(tmp_path: Path, monkeypatch, request) -> 
     monkeypatch.setattr(tk, "Tk", create_root)
     monkeypatch.setattr(pystray, "Icon", create_icon)
     monkeypatch.setattr(tray, "RuntimeController", create_controller)
+    monkeypatch.setattr(tray.WhisperModelManager, "has_preparation_marker", lambda self: True)
     monkeypatch.setattr(settings_ui, "SettingsView", create_view)
     monkeypatch.setattr(messagebox, "showerror", lambda title, text, **kwargs: errors.append(text))
     monkeypatch.setattr(messagebox, "askokcancel", lambda *args, **kwargs: True)
@@ -247,6 +248,271 @@ def test_real_tray_and_settings_window(tmp_path: Path, monkeypatch, request) -> 
     assert len([call for call in calls if isinstance(call, AppConfig)]) >= 2
     assert controllers[0].worker is None
     assert not icons[0]._running
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+@pytest.mark.parametrize(
+    "scenario",
+    ["accept", "decline", "failure", "prepared", "runtime-failure", "startup-accept", "startup-decline"],
+)
+def test_saving_model_and_allowlist_gates_restart(tmp_path, monkeypatch, request, scenario):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import threading
+    import tkinter as tk
+    from tkinter import messagebox
+
+    import pystray
+
+    from dosbox_voice import settings_ui, tray
+    from dosbox_voice.transcription import WhisperModelManager
+
+    path = tmp_path / "config.toml"
+    config = load_config(path).config
+    state_path = tmp_path / "model-prepared.json"
+    calls, preparations, downloads, prompts, errors, failures = [], [], [], [], [], []
+    controllers, views = [], []
+    release_cleanup = threading.Event()
+    cleaning_up = threading.Event()
+    real_tk, real_view, real_controller = tk.Tk, settings_ui.SettingsView, tray.RuntimeController
+    prepared_profile = scenario in ("prepared", "runtime-failure")
+    startup = scenario.startswith("startup-")
+    active = threading.Event()
+
+    def download(name, **kwargs):
+        downloads.append(kwargs["local_files_only"])
+        if name == "small.en" and scenario == "failure" and len(preparations) == 1:
+            raise RuntimeError("network unavailable")
+        return str(tmp_path)
+
+    def manager(profile):
+        return WhisperModelManager(
+            profile, state_path=state_path, cache_root=tmp_path / "cache",
+            download_model=download, model_factory=lambda *args, **kwargs: object(),
+        )
+
+    manager(config.transcription).prepare(output=lambda _: None)
+    if startup:
+        state_path.unlink()
+        release_cleanup.set()
+    downloads.clear()
+
+    class FakeApp:
+        def __init__(self, saved, *, stop_event, on_ready, **kwargs):
+            self.config, self.stop, self.ready = saved, stop_event, on_ready
+
+        def run(self):
+            assert not active.is_set()
+            active.set()
+            calls.append(self.config)
+            try:
+                if self.config.transcription.model == "small.en" and scenario == "runtime-failure":
+                    raise RuntimeError("prepared model cache is missing")
+                self.ready()
+                self.stop.wait(10)
+                if self.config.transcription.model == config.transcription.model:
+                    cleaning_up.set()
+                    release_cleanup.wait(5)
+            finally:
+                active.clear()
+
+    def prepare(profile, *, output):
+        assert not active.is_set()
+        preparations.append(profile)
+        return manager(profile).prepare(output=output)
+
+    def create_controller(saved):
+        controller = real_controller(saved, app_factory=FakeApp, prepare=prepare)
+        controllers.append(controller)
+        return controller
+
+    def create_view(*args, **kwargs):
+        view = real_view(*args, **kwargs)
+        views.append(view)
+        return view
+
+    class FakeIcon:
+        def __init__(self, *args, **kwargs):
+            self.title = ""
+            self.visible = False
+
+        def run_detached(self, *, setup):
+            setup(self)
+
+        def update_menu(self):
+            pass
+
+        def stop(self):
+            self.visible = False
+
+    def consent(title, text, **kwargs):
+        prompts.append(text)
+        assert load_config(path).config.transcription.model == (config.transcription.model if startup else "small.en")
+        if len(prompts) == 1:
+            assert controllers[0].stop_event.is_set()
+            assert downloads == []
+        return scenario not in ("decline", "startup-decline") or len(prompts) > 1
+
+    def create_root():
+        root = real_tk()
+
+        def check_startup():
+            try:
+                controller, view = controllers[0], views[0]
+                declined = scenario == "startup-decline"
+                expected = "Model preparation required" if declined else "Ready"
+                if controller.status != expected:
+                    root.after(50, check_startup)
+                    return
+                assert len(prompts) == 1
+                assert not view.dirty
+                assert errors == []
+                assert len(calls) == (0 if declined else 1)
+                assert downloads == ([] if declined else [False])
+                assert len(preparations) == (0 if declined else 1)
+                if declined:
+                    assert controller.worker is None
+                    assert view.notebook.select() == str(view.pages["transcription"])
+                    assert "Prepare saved model" in view.feedback.get()
+                else:
+                    assert calls == [config]
+                    assert view.feedback.get() == "All changes saved"
+                controller.quit()
+            except BaseException as exc:
+                failures.append(exc)
+                root.quit()
+
+        def exercise():
+            try:
+                controller, view = controllers[0], views[0]
+                if controller.status != "Ready":
+                    root.after(50, exercise)
+                    return
+                if prepared_profile:
+                    manager(replace(config.transcription, model="small.en")).prepare(output=lambda _: None)
+                    downloads.clear()
+                model = view.controls[("transcription", "model")]
+                model.set("small.en")
+                allowlist = view.controls[("target", "allowed_executables")]
+                allowlist.delete("1.0", "end")
+                allowlist.insert("1.0", "notepad.exe\ndosbox.exe")
+                view.save_button.invoke()
+                saved = load_config(path).config
+                assert saved.transcription.model == "small.en"
+                assert saved.target.allowed_executables == ("notepad.exe", "dosbox.exe")
+                assert controller.config == saved
+                assert not view.dirty
+                assert downloads == []
+                assert preparations == []
+                assert len(calls) == 1
+                assert len(prompts) == (0 if prepared_profile else 1)
+                if not prepared_profile:
+                    assert view.notebook.select() == str(view.pages["transcription"])
+                    expected_feedback = "stopped" if scenario == "decline" else "Preparing"
+                    assert expected_feedback in view.feedback.get()
+                root.after(100, finish_cleanup)
+            except BaseException as exc:
+                failures.append(exc)
+                root.quit()
+
+        def finish_cleanup():
+            try:
+                assert cleaning_up.is_set()
+                assert len(calls) == 1
+                assert preparations == []
+                release_cleanup.set()
+                root.after(100, check_result)
+            except BaseException as exc:
+                failures.append(exc)
+                root.quit()
+
+        def check_result():
+            try:
+                controller, view = controllers[0], views[0]
+                expected = (
+                    "Model preparation required" if scenario == "decline"
+                    else "Error" if scenario in ("failure", "runtime-failure") else "Ready"
+                )
+                if controller.status != expected:
+                    root.after(50, check_result)
+                    return
+                assert not view.dirty
+                assert load_config(path).config == controller.config
+                if scenario == "decline":
+                    assert controller.worker is None
+                    assert calls == [config]
+                    assert preparations == downloads == errors == []
+                    assert "Prepare saved model" in view.feedback.get()
+                elif scenario == "failure":
+                    assert controller.worker is None
+                    assert calls == [config]
+                    assert len(preparations) == 1
+                    assert downloads == [False]
+                    assert any("network unavailable" in error for error in errors)
+                    assert "failed" in view.feedback.get()
+                else:
+                    assert len(calls) == 2
+                    assert calls[-1].target.allowed_executables == ("notepad.exe", "dosbox.exe")
+                    assert len(preparations) == (0 if prepared_profile else 1)
+                    assert downloads == ([] if prepared_profile else [False])
+                    if scenario == "runtime-failure":
+                        assert any("cache is missing" in error for error in errors)
+                        assert "failed" in view.feedback.get()
+                    else:
+                        assert errors == []
+                        assert view.feedback.get() == "All changes saved"
+                if scenario in ("decline", "failure"):
+                    view.prepare_button.invoke()
+                    root.after(100, check_retry)
+                else:
+                    controller.quit()
+            except BaseException as exc:
+                failures.append(exc)
+                root.quit()
+
+        def check_retry():
+            try:
+                controller, view = controllers[0], views[0]
+                if controller.status != "Ready":
+                    root.after(50, check_retry)
+                    return
+                assert len(prompts) == 2
+                assert len(preparations) == (2 if scenario == "failure" else 1)
+                assert downloads == ([False, False] if scenario == "failure" else [False])
+                assert len(calls) == 2
+                assert calls[-1] == load_config(path).config
+                assert not view.dirty
+                assert view.feedback.get() == "All changes saved"
+                controller.quit()
+            except BaseException as exc:
+                failures.append(exc)
+                root.quit()
+
+        def timeout():
+            failures.append(AssertionError("Save preparation case timed out"))
+            root.quit()
+
+        root.after(200, check_startup if startup else exercise)
+        root.after(8000, timeout)
+        return root
+
+    monkeypatch.setattr(tk, "Tk", create_root)
+    monkeypatch.setattr(pystray, "Icon", FakeIcon)
+    monkeypatch.setattr(tray, "RuntimeController", create_controller)
+    monkeypatch.setattr(tray, "WhisperModelManager", manager)
+    monkeypatch.setattr(settings_ui, "SettingsView", create_view)
+    monkeypatch.setattr(messagebox, "askokcancel", consent)
+    monkeypatch.setattr(messagebox, "showerror", lambda title, text, **kwargs: errors.append(text))
+    try:
+        tray.run_tray(config, path)
+    finally:
+        release_cleanup.set()
+    assert failures == []
+    assert controllers[0].worker is None
 
 
 @pytest.mark.skipif(
