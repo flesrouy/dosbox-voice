@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -147,6 +148,14 @@ def load_config(path: Path | None = None, *, create: bool = True) -> LoadedConfi
     return LoadedConfig(_parse_config(raw), resolved_path, created)
 
 
+def parse_config_text(text: str) -> AppConfig:
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid TOML: {exc}") from exc
+    return _parse_config(raw)
+
+
 def _parse_config(raw: dict[str, Any]) -> AppConfig:
     audio = _section(raw, "audio")
     transcription = _section(raw, "transcription")
@@ -160,7 +169,9 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
     audio_device = audio.get("device")
     if audio_device == "":
         audio_device = None
-    if audio_device is not None and not isinstance(audio_device, (str, int)):
+    if isinstance(audio_device, bool) or (
+        audio_device is not None and not isinstance(audio_device, (str, int))
+    ):
         raise ConfigError("audio.device must be a device name, device number, or empty")
 
     model = _string(transcription, "model", "tiny.en")
@@ -258,7 +269,12 @@ def _number(
     minimum: float,
 ) -> float:
     value = section.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < minimum:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < minimum
+    ):
         raise ConfigError(f"{key} must be a number greater than or equal to {minimum}")
     return float(value)
 

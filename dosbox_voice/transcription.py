@@ -91,7 +91,7 @@ class WhisperModelManager:
             raise TranscriptionError(
                 f"Could not download or initialize model {self._config.model!r}. "
                 "Check the internet connection and rerun "
-                "start-dosbox-voice.cmd --prepare-model. "
+                "DOSBox Voice.exe --prepare-model (or choose Prepare saved model in Settings). "
                 f"Details: {exc}"
             ) from exc
 
@@ -111,14 +111,15 @@ class WhisperModelManager:
             raise TranscriptionError(
                 f"Model {self._config.model!r} is not prepared for the current "
                 "model/device/compute configuration. Run "
-                "start-dosbox-voice.cmd --prepare-model while online."
+                "DOSBox Voice.exe --prepare-model while online, or choose "
+                "Prepare saved model on the Speech model page."
             )
         try:
             return self._load(local_files_only=True)
         except Exception as exc:
             raise TranscriptionError(
                 f"Prepared model {self._config.model!r} is missing or incomplete in "
-                f"{self.cache_root}. Rerun start-dosbox-voice.cmd --prepare-model "
+                f"{self.cache_root}. Run DOSBox Voice.exe --prepare-model "
                 f"to repair it. Details: {exc}"
             ) from exc
 
@@ -147,7 +148,8 @@ class WhisperModelManager:
             from faster_whisper.utils import download_model
         except ImportError as exc:
             raise TranscriptionError(
-                "faster-whisper is not installed; rerun start-dosbox-voice.cmd"
+                "faster-whisper is unavailable; reinstall the portable application "
+                "or install the project dependencies for a source checkout"
             ) from exc
         return self._download_model or download_model, self._model_factory or WhisperModel
 
@@ -231,7 +233,8 @@ class WhisperTranscriber:
         except Exception as exc:
             raise TranscriptionError(
                 f"Could not warm local model {self._config.model!r}: {exc}. "
-                "Rerun start-dosbox-voice.cmd --prepare-model."
+                "Choose Prepare saved model in Settings, or run "
+                "DOSBox Voice.exe --prepare-model."
             ) from exc
 
     def transcribe(self, samples: Any) -> str:

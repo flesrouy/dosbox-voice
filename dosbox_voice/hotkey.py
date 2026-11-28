@@ -127,18 +127,7 @@ class GlobalPushToTalk:
         self._events.put(HotkeyEvent(kind))
 
     def _require_suppressible_single_key(self, parsed: Any) -> None:
-        try:
-            is_single_key = len(parsed) == 1 and len(parsed[0]) == 1
-        except TypeError as exc:
-            raise HotkeyError(
-                f"Could not interpret hotkey {self._combination!r} for selective suppression"
-            ) from exc
-        if not is_single_key:
-            raise HotkeyError(
-                "Selective suppression supports one key only. "
-                f"Hotkey {self._combination!r} is a combination or sequence; "
-                "set hotkey.suppress = false or configure a single key such as \"f1\"."
-            )
+        require_suppressible_single_key(self._combination, parsed)
 
     def _drain_events(self) -> None:
         while True:
@@ -146,3 +135,29 @@ class GlobalPushToTalk:
                 self._events.get_nowait()
             except queue.Empty:
                 return
+
+
+def require_suppressible_single_key(combination: str, parsed: Any) -> None:
+    try:
+        is_single_key = len(parsed) == 1 and len(parsed[0]) == 1
+    except TypeError as exc:
+        raise HotkeyError(
+            f"Could not interpret hotkey {combination!r} for selective suppression"
+        ) from exc
+    if not is_single_key:
+        raise HotkeyError(
+            "Selective suppression supports one key only. "
+            f"Hotkey {combination!r} is a combination or sequence; "
+            "set hotkey.suppress = false or configure a single key such as \"f1\"."
+        )
+
+
+def validate_hotkey(combination: str, *, suppress: bool) -> None:
+    try:
+        import keyboard
+
+        parsed = keyboard.parse_hotkey(combination)
+    except (ImportError, ValueError, KeyError) as exc:
+        raise HotkeyError(f"Could not parse global hotkey {combination!r}: {exc}") from exc
+    if suppress:
+        require_suppressible_single_key(combination, parsed)
