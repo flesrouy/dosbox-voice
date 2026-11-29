@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from dosbox_voice.configuration import TranscriptionConfig
+from dosbox_voice.configuration import (
+    ALTERNATIVE_MODELS, ConfigError, TranscriptionConfig, validate_transcription_profile,
+)
 from dosbox_voice.mapping import normalize_transcript
 
 
@@ -241,9 +243,13 @@ class WhisperTranscriber:
                 "DOSBox Voice.exe --prepare-model."
             ) from exc
 
-    def transcribe(self, samples: Any) -> str:
+    def transcribe(self, samples: Any, *, sample_rate: int = 16000) -> str:
         self.load()
         try:
+            if sample_rate != 16000:
+                import soxr
+
+                samples = soxr.resample(samples, sample_rate, 16000)
             segments, _ = self._model.transcribe(
                 samples,
                 **self._decode_options(),
@@ -271,6 +277,222 @@ def prepare_configured_model(
     config: TranscriptionConfig,
     *,
     output: Callable[[str], None] = print,
-    manager: WhisperModelManager | None = None,
+    manager: WhisperModelManager | AlternativeModelManager | None = None,
 ) -> PreparedModel:
-    return (manager or WhisperModelManager(config)).prepare(output)
+    return (manager or create_model_manager(config)).prepare(output)
+
+
+class AlternativeModelManager:
+    """Share the validated offline adapters and prepared weights with benchmarking."""
+
+    def __init__(
+        self, config: TranscriptionConfig, *,
+        adapter_factory: Callable[[str], Any] | None = None,
+    ) -> None:
+        try:
+            validate_transcription_profile(config)
+        except ConfigError as exc:
+            raise TranscriptionError(str(exc)) from exc
+        if config.model not in ALTERNATIVE_MODELS:
+            raise TranscriptionError(f"Unknown alternative model: {config.model}")
+        self._config = config
+        self._adapter_factory = adapter_factory
+
+    def _adapter(self) -> Any:
+        if self._adapter_factory is not None:
+            return self._adapter_factory(self._config.model)
+        from dosbox_voice.benchmark_models import create_adapter
+
+        return create_adapter(
+            self._config.model, **({"context": self._config.context} if self._config.context else {}),
+        )
+
+    def has_preparation_marker(self) -> bool:
+        if self._adapter_factory is None:
+            from dosbox_voice.benchmark_models import readiness
+
+            return readiness(self._config.model).can_compare
+        adapter = self._adapter()
+        try:
+            adapter.check_ready()
+            return True
+        except RuntimeError:
+            return False
+        finally:
+            adapter.close()
+
+    def load_runtime(self) -> tuple[Path, Any]:
+        adapter = self._adapter()
+        try:
+            adapter.check_ready()
+            adapter.load()
+            if adapter.model_path is None:
+                raise TranscriptionError("Loaded model did not provide its local path.")
+            return adapter.model_path, adapter
+        except Exception as exc:
+            adapter.close()
+            raise TranscriptionError(
+                f"Could not load {self._config.model!r} offline. Choose Prepare saved model "
+                f"on the Speech model page to verify or repair its weights. Details: {exc}"
+            ) from exc
+
+    def prepare(self, output: Callable[[str], None] = print) -> PreparedModel:
+        cached = self.has_preparation_marker()
+        output(f"Preparing {self._config.model!r}; reusing local benchmark weights when available.")
+        adapter = self._adapter()
+        try:
+            if cached:
+                adapter.check_ready()
+                adapter.load()
+            else:
+                if self._adapter_factory is None:
+                    from dosbox_voice.benchmark_models import verify_runtimes
+
+                    verify_runtimes([self._config.model])
+                adapter.prepare()
+            path = adapter.model_path
+            if path is None:
+                raise TranscriptionError("Prepared model did not provide its local path.")
+            cache = (
+                adapter.state_root / "moonshine-cache"
+                if self._config.model == "moonshine-small" else adapter.cache_root
+            )
+            output(f"Model verified locally: {self._config.model!r} at {path}")
+            return PreparedModel(self._config.model, path, cache, not cached)
+        except Exception as exc:
+            raise TranscriptionError(f"Could not prepare {self._config.model!r}: {exc}") from exc
+        finally:
+            adapter.close()
+
+
+class AlternativeTranscriber:
+    def __init__(
+        self, config: TranscriptionConfig, *, sample_rate: int = 16000,
+        manager: AlternativeModelManager | None = None,
+    ) -> None:
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate < 8000:
+            raise TranscriptionError("Audio sample rate must be an integer of at least 8000 Hz.")
+        self._manager = manager or AlternativeModelManager(config)
+        self._sample_rate = sample_rate
+        self._model: Any = None
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    def load(self) -> None:
+        if not self.loaded:
+            _, self._model = self._manager.load_runtime()
+
+    def warm(self) -> None:
+        import numpy as np
+
+        self.transcribe(np.zeros(self._sample_rate // 4, dtype=np.float32))
+
+    def transcribe(self, samples: Any, *, sample_rate: int | None = None) -> str:
+        self.load()
+        try:
+            import numpy as np
+
+            audio = np.asarray(samples, dtype=np.float32)
+            if audio.ndim != 1 or not np.isfinite(audio).all():
+                raise TranscriptionError("Speech audio must contain finite mono samples.")
+            input_rate = self._sample_rate if sample_rate is None else sample_rate
+            if isinstance(input_rate, bool) or not isinstance(input_rate, int) or input_rate < 8000:
+                raise TranscriptionError("Invalid recording sample rate.")
+            if input_rate != 16000 and audio.size:
+                import soxr
+
+                audio = soxr.resample(audio, input_rate, 16000)
+            return normalize_transcript(self._model.transcribe(audio))
+        except Exception as exc:
+            raise TranscriptionError(f"Speech transcription failed: {exc}") from exc
+
+    def close(self) -> None:
+        model, self._model = self._model, None
+        if model is not None:
+            model.close()
+
+
+def create_model_manager(config: TranscriptionConfig) -> WhisperModelManager | AlternativeModelManager:
+    return (
+        AlternativeModelManager(config) if config.model in ALTERNATIVE_MODELS
+        else WhisperModelManager(config)
+    )
+
+
+def create_transcriber(
+    config: TranscriptionConfig, *, sample_rate: int = 16000,
+) -> WhisperTranscriber | AlternativeTranscriber | CalibratedTranscriber:
+    try:
+        validate_transcription_profile(config)
+    except ConfigError as exc:
+        raise TranscriptionError(str(exc)) from exc
+    transcriber = (
+        AlternativeTranscriber(config, sample_rate=sample_rate)
+        if config.model in ALTERNATIVE_MODELS else WhisperTranscriber(config)
+    )
+    return CalibratedTranscriber(transcriber, config) if config.use_corrections else transcriber
+
+
+class CalibratedTranscriber:
+    """An opt-in exact command correction layer, not model-weight training."""
+
+    def __init__(self, transcriber: Any, config: TranscriptionConfig) -> None:
+        self._transcriber = transcriber
+        self._config = config
+        self.raw_transcript = ""
+        self._corrections: dict[str, str] = {}
+        self.warnings: tuple[str, ...] = ()
+
+    @property
+    def loaded(self) -> bool:
+        return self._transcriber.loaded
+
+    def load(self) -> None:
+        self.reload_corrections()
+        self._transcriber.load()
+
+    def reload_corrections(self) -> None:
+        from dosbox_voice.failure_recordings import FailureRecordingError, FailureRecordingStore
+        from dosbox_voice.benchmark import words
+        import logging
+
+        corrections: dict[str, str] = {}
+        ambiguous: set[str] = set()
+        try:
+            store = FailureRecordingStore()
+            for key in store.keys():
+                recording = store.load(key)
+                if (
+                    recording.profile.model != self._config.model
+                    or recording.profile.language != self._config.language or recording.error
+                ):
+                    continue
+                original = " ".join(words(recording.transcript))
+                reference = recording.reference
+                if not original or words(recording.transcript) == words(reference):
+                    continue
+                if original in corrections and words(corrections[original]) != words(reference):
+                    ambiguous.add(original)
+                corrections[original] = reference
+        except FailureRecordingError as exc:
+            raise TranscriptionError(f"Could not load calibration corrections: {exc}") from exc
+        for key in ambiguous:
+            corrections.pop(key, None)
+            logging.getLogger(__name__).warning("Ambiguous calibration correction ignored: %r", key)
+        self.warnings = tuple(f"WARNING: ambiguous learned correction skipped: {key!r}" for key in sorted(ambiguous))
+        self._corrections = corrections
+
+    def warm(self) -> None:
+        self._transcriber.warm()
+
+    def transcribe(self, samples: Any, **kwargs: Any) -> str:
+        from dosbox_voice.benchmark import words
+
+        self.raw_transcript = self._transcriber.transcribe(samples, **kwargs)
+        return self._corrections.get(" ".join(words(self.raw_transcript)), self.raw_transcript)
+
+    def close(self) -> None:
+        self._corrections.clear()
+        self._transcriber.close()

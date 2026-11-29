@@ -198,6 +198,28 @@ def ready_preview_controller(*, dry_run=False):
     return controller, preview, clock
 
 
+def test_replay_batch_stays_busy_until_all_results_and_cancelled_results_are_discarded():
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+
+    controller, preview, _ = ready_preview_controller()
+    clip = AudioClip(np.zeros(16000, dtype=np.float32), 16000, 1)
+    controller.replay_recordings([("one", clip), ("two", clip)])
+    first = controller.preview_commands.get_nowait()
+    second = controller.preview_commands.get_nowait()
+    assert first.cancelled is second.cancelled
+    controller.preview_events.put(PreviewEvent("result", "Done", preview, "one"))
+    controller.poll()
+    assert controller.test_state == "transcribing"
+    controller.set_test_mode(False)
+    controller.set_test_mode(True)
+    assert second.cancelled.is_set()
+    controller.preview_events.put(PreviewEvent("result", "Stale result", preview, "two"))
+    controller.poll()
+    assert "two" not in controller.replay_results
+    assert controller.latest_preview is None
+
+
 def test_notepad_send_waits_three_seconds_and_uses_latest_preview():
     controller, preview, clock = ready_preview_controller()
     controller.schedule_notepad_send()

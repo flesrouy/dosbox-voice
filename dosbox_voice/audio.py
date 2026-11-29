@@ -101,6 +101,15 @@ class AudioRecorder:
         duration = len(samples) / self._config.sample_rate
         return AudioClip(samples, self._config.sample_rate, duration)
 
+    def snapshot(self) -> Any:
+        import numpy as np
+
+        with self._lock:
+            if self._status_messages:
+                raise AudioError(f"Audio capture reported: {'; '.join(self._status_messages)}")
+            chunks = list(self._chunks)
+        return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float32)
+
     def cancel(self) -> None:
         stream = self._stream
         self._stream = None

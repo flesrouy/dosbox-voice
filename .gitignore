@@ -3,5 +3,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .venv/
+.venv-benchmark/
 build/
 dist/
+dist-wizard/

@@ -8,7 +8,7 @@ from tkinter import messagebox, ttk
 from typing import Any
 
 from dosbox_voice.app import SpeechPreview
-from dosbox_voice.configuration import AppConfig
+from dosbox_voice.configuration import ALTERNATIVE_MODELS, AppConfig, TranscriptionConfig
 from dosbox_voice.mapping import describe_actions
 
 
@@ -19,7 +19,7 @@ PAGES = {
     "target": ("Applications", "Choose where voice input goes", "Only explicitly allowed applications can receive keyboard input."),
     "injection": ("Typing", "Control the final keystrokes", "Fine-tune how recognized text reaches your application."),
     "phrases": ("Phrase shortcuts", "Say less. Do more.", "Map spoken phrases to text or keys."),
-    "test": ("Test", "Test your setup", "Speech preview and a guarded Notepad test."),
+    "benchmark": ("Benchmark", "Compare voice models", "Read adventure-game prompts once. Compare identical recordings offline."),
     "activity": ("Activity", "See what is happening", "Recording, recognized speech, and runtime diagnostics in one place."),
 }
 
@@ -29,21 +29,23 @@ FIELD_COPY = {
     ("audio", "device"): ("Input device", "Leave blank for the Windows default. Otherwise enter a device name or number."),
     ("audio", "sample_rate"): ("Sample rate (Hz)", "16,000 Hz is recommended for speech recognition."),
     ("audio", "minimum_seconds"): ("Minimum recording (seconds)", "Clips shorter than this are discarded. Default: 0.15."),
-    ("transcription", "model"): ("Whisper model", "tiny.en is fast and English-only. Larger models trade speed for accuracy."),
+    ("transcription", "model"): ("Speech model", "Whisper: tiny.en/base.en/small.en. rumble: Rumble-2-Flash. moonshine-small: Moonshine English Small Streaming. Alternatives use fixed CPU/English settings; Whisper-only controls are disabled."),
     ("transcription", "device"): ("Processing device", "Use cpu for compatibility, or cuda with a supported NVIDIA GPU."),
-    ("transcription", "compute_type"): ("Compute precision", "int8 is recommended for CPU. GPU options depend on your hardware."),
+    ("transcription", "compute_type"): ("Compute precision", "Whisper CPU: int8 recommended. Rumble: float32. Moonshine: native quantized (int8)."),
     ("transcription", "language"): ("Recognition language", "Use a language code such as en. Leave blank to detect automatically."),
-    ("transcription", "beam_size"): ("Decoding beam size", "1 favors speed. Higher values explore more possible transcriptions."),
-    ("transcription", "vad_filter"): ("Filter non-speech audio", "Usually unnecessary: push to talk already limits the recording."),
+    ("transcription", "beam_size"): ("Decoding beam size", "Whisper only: 1 favors speed. Higher values explore more possible transcriptions."),
+    ("transcription", "vad_filter"): ("Filter non-speech audio", "Whisper only. Usually unnecessary: push to talk already limits the recording."),
+    ("transcription", "context"): ("Vocabulary hints", "Rumble only: game-specific names and words, not complete expected answers. Optional; at most 1000 characters."),
+    ("transcription", "use_corrections"): ("Use learned command corrections", "Optional for every model. Exact learned misrecognitions are rewritten; free-form dictation can be affected. Ambiguous corrections are skipped. This does not train model weights."),
     ("target", "allowed_executables"): ("Allowed executable filenames", "One executable filename per line. Exact filenames only; no wildcards or partial matches."),
     ("injection", "press_enter"): ("Submit after typing", "Append Enter unless the command already ends with an Enter key."),
-    ("injection", "character_delay_ms"): ("Delay between characters (ms)", "Increase this if your emulator misses keystrokes. Default: 12."),
+    ("injection", "character_delay_ms"): ("Delay between characters (ms)", "Increase this if your emulator misses keystrokes. Default: 25."),
     ("injection", "dry_run"): ("Preview without typing", "Recognize speech and show the result without sending keyboard input."),
 }
 
 SUGGESTIONS = {
     ("hotkey", "combination"): ("f1", "f9", "ctrl+alt+space"),
-    ("transcription", "model"): ("tiny.en", "base.en", "small.en", "tiny", "base", "small"),
+    ("transcription", "model"): ("tiny.en", "base.en", "small.en", "tiny", "base", "small", "rumble", "moonshine-small"),
     ("transcription", "device"): ("cpu", "cuda", "auto"),
     ("transcription", "compute_type"): ("int8", "float16", "float32", "int8_float16"),
     ("transcription", "language"): ("en", "es", "fr", "de", ""),
@@ -94,6 +96,12 @@ class SettingsView:
             f"+{top + (available_height - height) // 2}"
         )
         root.minsize(min(700, width), min(480, height))
+        self._normal_minimum = root.minsize()
+        scale = float(root.tk.call("tk", "scaling")) / (96 / 72)
+        self._benchmark_minimum = (
+            min(round(1060 * scale), available_width - 48),
+            min(round(640 * scale), available_height - 96),
+        )
         root.columnconfigure(1, weight=1)
         root.rowconfigure(1, weight=1)
 
@@ -137,6 +145,19 @@ class SettingsView:
             )
             button.pack(fill="x", pady=2)
             self.navigation[section] = button
+            if section == "benchmark":
+                page.configure(padding=(12, 0))
+                continue
+            if section == "transcription":
+                page.configure(padding=(12, 0))
+                self.speech_notebook = ttk.Notebook(page, style="Benchmark.TNotebook")
+                self.speech_notebook.pack(fill="both", expand=True)
+                self.speech_pages = {}
+                for key, label in (("model", "Model"), ("test", "Test"), ("calibration", "Calibration")):
+                    tab = ttk.Frame(self.speech_notebook, style="Page.TFrame")
+                    self.speech_notebook.add(tab, text=label)
+                    self.speech_pages[key] = tab
+                page = self.speech_pages["model"]
             heading = ttk.Label(page, text=title, style="Title.TLabel", wraplength=560)
             heading.pack(anchor="w", fill="x")
             description = ttk.Label(page, text=subtitle, style="Subtitle.TLabel", wraplength=560)
@@ -146,7 +167,7 @@ class SettingsView:
             page.bind("<Configure>", lambda event, labels=(heading, description): [
                 label.configure(wraplength=max(180, event.width - 40)) for label in labels
             ])
-            if section in ("phrases", "activity", "test"):
+            if section in ("phrases", "activity", "test", "benchmark"):
                 continue
             card = self._scrolling_card(page)
             section_config = getattr(config, section)
@@ -191,16 +212,18 @@ class SettingsView:
         self.phrases = self._text_editor(phrase_page, name="phrases", height=10)
         self.log = self._text_editor(self.pages["activity"], name="activity", height=10, read_only=True)
 
-        test_page = self.pages["test"]
+        test_page = self.speech_pages["test"]
         toolbar = ttk.Frame(test_page, style="Page.TFrame")
         toolbar.pack(fill="x", pady=(0, 12))
         self.record_test_button = ttk.Button(toolbar, text="Record test", style="Primary.TButton")
         self.stop_test_button = ttk.Button(toolbar, text="Stop", style="Secondary.TButton")
         self.send_test_button = ttk.Button(toolbar, text="Send to Notepad", style="Secondary.TButton")
         self.cancel_send_button = ttk.Button(toolbar, text="Cancel send", style="Secondary.TButton")
+        self.review_button = ttk.Button(toolbar, text="Review failures...", style="Secondary.TButton")
         test_buttons = (
             self.record_test_button, self.stop_test_button,
             self.send_test_button, self.cancel_send_button,
+            self.review_button,
         )
         for index, button in enumerate(test_buttons):
             button.grid(row=index // 2, column=index % 2, sticky="w", padx=(0, 8), pady=(0, 6))
@@ -217,8 +240,11 @@ class SettingsView:
         self.test_output.tag_configure("error", foreground="#a82a2a")
         self.test_output.tag_configure("success", foreground="#176244")
         self._test_display: tuple[Any, ...] | None = None
+        from dosbox_voice.benchmark_ui import BenchmarkView
+        self.benchmark = BenchmarkView(self.pages["benchmark"])
 
         footer = ttk.Frame(root, style="Surface.TFrame", padding=(20, 12))
+        self.footer = footer
         footer.grid(row=2, column=1, sticky="ew")
         footer.columnconfigure(0, weight=1)
         self.feedback = tk.StringVar(value="All changes saved")
@@ -240,8 +266,18 @@ class SettingsView:
 
         for variable in self.variables.values():
             variable.trace_add("write", self._update_dirty)
+        self._whisper_options = {
+            key: getattr(TranscriptionConfig(), key)
+            for key in ("device", "compute_type", "language", "beam_size", "vad_filter")
+        }
+        self._alternate_selected = config.transcription.model in ALTERNATIVE_MODELS
+        self._rumble_context = config.transcription.context if config.transcription.model == "rumble" else ""
+        self._previous_model = config.transcription.model
+        self._configure_model_controls()
+        self.variables[("transcription", "model")].trace_add("write", self._configure_model_controls)
         self.phrases.bind("<<Modified>>", self._text_modified)
         self.notebook.bind("<<NotebookTabChanged>>", self._sync_navigation)
+        self.speech_notebook.bind("<<NotebookTabChanged>>", self._sync_navigation)
         self.select("hotkey")
         self.update_runtime("Starting", paused=False, dry_run=config.injection.dry_run, forced=force_dry_run)
 
@@ -291,6 +327,8 @@ class SettingsView:
                   bordercolor=[("disabled", "#dce4f0"), ("focus", "#122e63")])
         style.configure("Secondary.TButton", padding=(12, 8))
         style.map("Secondary.TButton", foreground=[("disabled", "#66758b")])
+        style.configure("Toolbar.TFrame", background="#eef2f7")
+        style.configure("Toolbar.Toolbutton", padding=(6, 6))
         style.configure("Nav.TButton", background="#172233", foreground="#b3bfd0", anchor="w",
                         font=("Segoe UI", 9), padding=(8, 3), borderwidth=1, bordercolor="#172233")
         style.map("Nav.TButton", background=[("pressed", "#354f74"), ("active", "#26364d")],
@@ -302,6 +340,46 @@ class SettingsView:
         style.layout("Pages.TNotebook.Tab", [])
         style.configure("Pages.TNotebook", borderwidth=0, background="#f4f6fa",
                         bordercolor="#f4f6fa", lightcolor="#f4f6fa", darkcolor="#f4f6fa")
+        style.element_create("Benchmark.Notebook.client", "from", "clam", "Notebook.client")
+        style.element_create("Benchmark.Notebook.tab", "from", "clam", "Notebook.tab")
+        indicator_height = max(2, round(float(self.root.tk.call("tk", "scaling"))))
+        self._tab_indicators = [
+            tk.PhotoImage(master=self.root, width=1, height=indicator_height)
+            for _ in range(2)
+        ]
+        self._tab_indicators[0].put("#ffffff", to=(0, 0, 1, indicator_height))
+        self._tab_indicators[1].put("#2563eb", to=(0, 0, 1, indicator_height))
+        style.element_create(
+            "Benchmark.Notebook.indicator", "image", self._tab_indicators[0],
+            ("selected", self._tab_indicators[1]), sticky="ew",
+        )
+        style.layout("Benchmark.TNotebook", [
+            ("Benchmark.Notebook.client", {"sticky": "nswe"}),
+        ])
+        style.configure(
+            "Benchmark.TNotebook", background="#ffffff", borderwidth=0,
+            bordercolor="#ffffff", lightcolor="#ffffff", darkcolor="#ffffff",
+            tabmargins=(8, 2, 8, 4),
+        )
+        style.layout("Benchmark.TNotebook.Tab", [
+            ("Benchmark.Notebook.tab", {"sticky": "nswe", "children": [
+                ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
+                    ("Notebook.focus", {"sticky": "nswe", "children": [
+                        ("Notebook.label", {"sticky": "nswe"}),
+                    ]}),
+                ]}),
+                ("Benchmark.Notebook.indicator", {"side": "bottom", "sticky": "ew"}),
+            ]}),
+        ])
+        style.configure(
+            "Benchmark.TNotebook.Tab", font=("Segoe UI", 10),
+            padding=(12, 4), background="#ffffff", foreground="#526174",
+            borderwidth=0, bordercolor="#ffffff", lightcolor="#ffffff", darkcolor="#ffffff",
+        )
+        style.map(
+            "Benchmark.TNotebook.Tab",
+            foreground=[("selected", "#2563eb"), ("active", "#2458a0")],
+        )
         style.configure("Card.TSeparator", background="#e8edf4")
 
     def _scrolling_card(self, page: ttk.Frame) -> ttk.Frame:
@@ -379,6 +457,10 @@ class SettingsView:
             wrap = max(140, event.width - (32 if stacked else widget.winfo_reqwidth() + 64))
             title_label.configure(wraplength=wrap)
             help_label.configure(wraplength=wrap)
+            # Wrapping can shorten a scrolled-off card without a card Configure event.
+            canvas = card.master
+            if isinstance(canvas, tk.Canvas):
+                canvas.after_idle(lambda: canvas.configure(scrollregion=canvas.bbox("all")))
 
         item.bind("<Configure>", arrange)
         if not isinstance(widget, tk.Text):
@@ -437,11 +519,77 @@ class SettingsView:
         else:
             self.variables[(section, key)].set("" if value is None else value)
 
+    def _configure_model_controls(self, *args: Any) -> None:
+        model = self.get_value("transcription", "model")
+        if self._previous_model == "rumble" and model != "rumble":
+            self._rumble_context = self.get_value("transcription", "context")
+        if model != "rumble":
+            self.set_value("transcription", "context", "")
+        elif self._previous_model != "rumble":
+            self.set_value("transcription", "context", self._rumble_context)
+        self.controls[("transcription", "context")].state(["!disabled"] if model == "rumble" else ["disabled"])
+        self._previous_model = model
+        alternative = model in ALTERNATIVE_MODELS
+        if alternative:
+            if not self._alternate_selected:
+                self._whisper_options = {
+                    key: self.get_value("transcription", key) for key in self._whisper_options
+                }
+            options = {
+                "device": "cpu", "compute_type": ALTERNATIVE_MODELS[model],
+                "language": "en", "beam_size": 1, "vad_filter": False,
+            }
+            for key, value in options.items():
+                self.set_value("transcription", key, value)
+        elif self._alternate_selected:
+            for key, value in self._whisper_options.items():
+                self.set_value("transcription", key, value)
+        for key in self._whisper_options:
+            self.controls[("transcription", key)].state(
+                ["disabled"] if alternative else ["!disabled"],
+            )
+        self._alternate_selected = alternative
+
     def select(self, section: str) -> None:
-        self.notebook.select(self.pages[section])
+        if section in ("test", "calibration"):
+            self.notebook.select(self.pages["transcription"])
+            self.speech_notebook.select(self.speech_pages[section])
+        else:
+            self.notebook.select(self.pages[section])
         self._sync_navigation()
 
+    @property
+    def speech_tab(self) -> str | None:
+        if self.notebook.select() != str(self.pages["transcription"]):
+            return None
+        return next(key for key, page in self.speech_pages.items() if self.speech_notebook.select() == str(page))
+
+    @property
+    def testing(self) -> bool:
+        return self.speech_tab in ("test", "calibration")
+
     def _sync_navigation(self, event: tk.Event | None = None) -> None:
+        benchmark = self.notebook.select() == str(self.pages["benchmark"])
+        if benchmark or self.testing:
+            left, top, width, height = desktop_work_area(self.root)
+            self.root.minsize(
+                min(self._benchmark_minimum[0], width - 48),
+                min(self._benchmark_minimum[1], height - 96),
+            )
+            if self.root.state() != "zoomed":
+                self.root.update_idletasks()
+                x = max(left + 24, min(self.root.winfo_x(), left + width - self.root.winfo_width() - 24))
+                y = max(top + 24, min(self.root.winfo_y(), top + height - self.root.winfo_height() - 48))
+                if (x, y) != (self.root.winfo_x(), self.root.winfo_y()):
+                    self.root.geometry(f"+{x}+{y}")
+        else:
+            self.root.minsize(*self._normal_minimum)
+        if self.testing:
+            self.footer.grid_remove()
+            self.mode.grid_remove()
+        else:
+            self.footer.grid()
+            self.mode.grid()
         for key, button in self.navigation.items():
             button.configure(style=(
                 "Selected.Nav.TButton" if self.notebook.select() == str(self.pages[key]) else "Nav.TButton"
@@ -501,10 +649,18 @@ class SettingsView:
             f"{config.transcription.compute_type}\n"
             f"Microphone: {config.audio.device if config.audio.device is not None else 'Windows default'}"
             f" / {config.audio.sample_rate} Hz  |  Hotkey: {config.hotkey.combination}\n"
+        )
+        text += (
+            "Decoding: backend defaults / English / completed after recording stops\n\n"
+            if config.transcription.model in ALTERNATIVE_MODELS else
             f"Decoding: beam {config.transcription.beam_size} / "
             f"VAD {'on' if config.transcription.vad_filter else 'off'} / "
             f"language {config.transcription.language or 'auto'}\n\n"
         )
+        if config.transcription.context:
+            text += f"Vocabulary hints: {config.transcription.context}\n\n"
+        if config.transcription.use_corrections:
+            text += "Learned corrections enabled; raw recognition is shown separately.\n\n"
         if preview is not None:
             text += (
                 f"Recognized text:\n{preview.text or '(No speech recognized)'}\n\n"
@@ -513,6 +669,8 @@ class SettingsView:
                 f"Phrase mapping: {preview.matched_phrase or '(Free-form dictation)'}\n"
                 f"Proposed keystrokes:\n{describe_actions(preview.actions) if preview.actions else '(Nothing to send)'}\n\n"
             )
+            if preview.raw_text is not None and preview.raw_text != preview.text:
+                text += f"Raw recognition before correction:\n{preview.raw_text}\n\n"
         text += "Use Record/Stop or hold the hotkey. Save settings changes before testing.\n\n"
         text += (
             "Notepad sending is disabled in dry-run mode. Disable Preview without typing "

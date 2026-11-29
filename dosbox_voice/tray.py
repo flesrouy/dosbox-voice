@@ -16,7 +16,9 @@ from dosbox_voice.configuration import AppConfig, ConfigError, parse_config_text
 from dosbox_voice.hotkey import HotkeyError
 from dosbox_voice.mapping import SequenceParseError
 from dosbox_voice.settings import build_settings_text, save_settings
-from dosbox_voice.transcription import WhisperModelManager, prepare_configured_model
+from dosbox_voice.transcription import create_model_manager, prepare_configured_model
+from dosbox_voice.benchmark import BenchmarkError, export_report
+from dosbox_voice.benchmark_controller import BenchmarkController
 
 
 class TrayError(RuntimeError):
@@ -39,9 +41,19 @@ class RuntimeController:
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
         self.preview_mode = threading.Event()
+        self.automatic_recording = threading.Event()
         self.preview_commands: queue.Queue[PreviewCommand] = queue.Queue()
         self.preview_events: queue.Queue[PreviewEvent] = queue.Queue()
         self.latest_preview: SpeechPreview | None = None
+        self.last_recording: Any = None
+        self.recording_events: queue.Queue[Any] = queue.Queue()
+        self.recording_revision = 0
+        self.recording_started_revision = 0
+        self.current_app: Any = None
+        self.replay_results: dict[str, tuple[PreviewEvent, Any]] = {}
+        self._replay_token: threading.Event | None = None
+        self._replay_remaining: set[str] = set()
+        self._replay_profile = config.transcription
         self.test_state = "idle"
         self.test_message = "Record a test using the buttons or your push-to-talk hotkey."
         self._pending_send: tuple[float, SpeechPreview, threading.Event] | None = None
@@ -56,12 +68,39 @@ class RuntimeController:
         self._failed = False
         self._preparation_required = False
         self.quitting = False
+        self.benchmark_active = False
+        self._benchmark_restore = False
+        self._benchmark_status = "Stopped"
+
+    def suspend_for_benchmark(self) -> None:
+        if self.preparing or self.quitting:
+            raise TrayError("Wait for preparation/shutdown before starting a benchmark.")
+        self._benchmark_restore = self._pending == "run" or (
+            self.worker is not None and self._operation == "run" and not self._failed
+        )
+        self._benchmark_status = self.status
+        self.benchmark_active = True
+        self._pending = None
+        self.stop_event.set()
+        self._clear_preview()
+        self.preview_mode.clear()
+        self.status = "Stopping" if self.worker is not None else "Benchmark mode"
+
+    def resume_after_benchmark(self) -> None:
+        self.benchmark_active = False
+        if not self.quitting:
+            if self._benchmark_restore:
+                self._pending = "run"
+            else:
+                self.status = self._benchmark_status
 
     @property
     def preparing(self) -> bool:
         return self._pending == "prepare" or self._operation == "prepare"
 
     def restart(self, config: AppConfig, *, prepare: bool = False) -> None:
+        if self.benchmark_active:
+            raise TrayError("Leave Benchmark and wait for cleanup before restarting.")
         self.config = config
         self._preparation_required = False
         self._pending = "prepare" if prepare else "run"
@@ -78,6 +117,7 @@ class RuntimeController:
         self.status = "Stopping" if self.worker is not None else "Model preparation required"
 
     def toggle_pause(self) -> None:
+        self.cancel_replay()
         self.cancel_send()
         if self.pause_event.is_set():
             self.pause_event.clear()
@@ -120,6 +160,11 @@ class RuntimeController:
             )
         if self.worker is None and self._pending is not None and not self.quitting:
             self._start(self._pending)
+        if self.benchmark_active and self.worker is None and not self.quitting:
+            self.status = "Benchmark mode"
+        while not self.recording_events.empty():
+            self.last_recording = self.recording_events.get_nowait()
+            self.recording_revision += 1
         self._poll_preview()
         return messages
 
@@ -134,11 +179,43 @@ class RuntimeController:
         self.preview_commands.put(PreviewCommand("cancel"))
 
     def _clear_preview(self) -> None:
+        self.cancel_replay()
         self.cancel_send()
         self._pending_send = None
         self.latest_preview = None
         self.test_state = "idle"
         self.test_message = "Record a new test. Only saved settings are used."
+
+    def cancel_test(self) -> None:
+        self._clear_preview()
+        self.preview_commands.put(PreviewCommand("cancel"))
+
+    def cancel_replay(self) -> None:
+        if self._replay_token is not None:
+            self._replay_token.set()
+            self._replay_token = None
+        self._replay_remaining.clear()
+
+    def replay_recordings(self, recordings: list[tuple[str, Any]]) -> None:
+        self._require_test_ready()
+        if self.test_state in ("recording", "transcribing", "countdown", "sending"):
+            raise PreviewError("Finish the current test before replaying recordings.")
+        if not recordings or len(recordings) > 500:
+            raise PreviewError("Select between 1 and 500 saved recordings.")
+        if sum(clip.samples.nbytes for _, clip in recordings) > 64 * 1024 * 1024:
+            raise PreviewError("Replay batch exceeds 64 MB; replay a smaller selection.")
+        self._clear_preview()
+        self.replay_results = {}
+        self._replay_token = threading.Event()
+        self._replay_profile = self.config.transcription
+        self._replay_remaining = {tag for tag, _ in recordings}
+        self.test_state = "transcribing"
+        for tag, clip in recordings:
+            self.preview_commands.put(PreviewCommand("replay", cancelled=self._replay_token, clip=clip, tag=tag))
+
+    def refresh_corrections(self) -> None:
+        self._require_test_ready()
+        self.preview_commands.put(PreviewCommand("refresh"))
 
     def record_test(self) -> None:
         self._require_test_ready()
@@ -159,7 +236,7 @@ class RuntimeController:
 
     def _require_test_ready(self) -> None:
         if not self.preview_mode.is_set() or self.status != "Ready" or self.pause_event.is_set():
-            raise PreviewError("Open Test and wait for the voice runtime to be ready and unpaused.")
+            raise PreviewError("Open the Test or Calibration tab under Speech model and wait for the voice runtime to be ready and unpaused.")
 
     def schedule_notepad_send(self) -> None:
         self._require_test_ready()
@@ -195,9 +272,19 @@ class RuntimeController:
                 break
             if not self.preview_mode.is_set() or self.stop_event.is_set():
                 continue
+            if event.tag is not None and event.state in ("result", "error"):
+                if self._replay_token is None or self._replay_token.is_set():
+                    continue
+                self.replay_results[event.tag] = (event, self._replay_profile)
+                self._replay_remaining.discard(event.tag)
             self.test_state, self.test_message = event.state, event.message
+            if self._replay_remaining:
+                self.test_state = "transcribing"
+                self.test_message = f"Replaying saved examples: {len(self._replay_remaining)} remaining. No keys sent."
             if event.state in ("idle", "recording"):
                 self.latest_preview = None
+                if event.state == "recording":
+                    self.recording_started_revision += 1
             elif event.preview is not None:
                 self.latest_preview = event.preview
             if event.state in ("idle", "recording", "error", "sent"):
@@ -241,18 +328,27 @@ class RuntimeController:
                     prepared = self._prepare(config.transcription, output=output)
                     output(f"Model prepared and verified: {prepared.model!r}")
                 else:
-                    self._app_factory(
+                    from dosbox_voice.failure_recordings import FailureRecording
+
+                    self.current_app = self._app_factory(
                         config, output=output,
                         stop_event=self.stop_event, pause_event=self.pause_event,
                         on_ready=lambda: self.events.put(("ready", "")),
                         preview_mode=self.preview_mode,
                         preview_commands=self.preview_commands,
                         on_preview=self.preview_events.put,
-                    ).run()
+                        automatic_recording=self.automatic_recording,
+                        on_recording=lambda clip, text, error: self.recording_events.put(
+                            FailureRecording(clip, text, config.transcription, error),
+                        ),
+                    )
+                    self.current_app.run()
             except Exception as exc:
                 # A worker exception must reach the desktop, not disappear in a thread.
                 output(traceback.format_exc())
                 self.events.put(("error", f"ERROR: {exc}"))
+            finally:
+                self.current_app = None
 
         self.worker = threading.Thread(target=work, name="dosbox-voice-runtime")
         self.worker.start()
@@ -261,7 +357,7 @@ class RuntimeController:
 def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> None:
     try:
         import tkinter as tk
-        from tkinter import messagebox
+        from tkinter import filedialog, messagebox
 
         import pystray
         import tomlkit
@@ -280,6 +376,12 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
     root.withdraw()
     root.title("DOSBox Voice settings")
     controller = RuntimeController(config)
+    benchmark = BenchmarkController(controller)
+    review_view: Any = None
+    calibration_view: Any = None
+    calibration: Any = None
+    review_store: Any = None
+    last_speech_tab: str | None = None
     commands: queue.Queue[str] = queue.Queue()
     original = ""
     persisted = config
@@ -294,6 +396,9 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
 
     def reload_settings() -> bool:
         nonlocal original, persisted
+        if benchmark.active:
+            messagebox.showerror("Benchmark active", "Leave Benchmark before reloading settings.", parent=root)
+            return False
         if view.dirty and not messagebox.askokcancel(
             "Discard unsaved changes?",
             "Reloading replaces your edits with the settings on disk.", parent=root,
@@ -320,7 +425,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         root.deiconify()
         root.lift()
         root.focus_force()
-        controller.set_test_mode(view.notebook.select() == str(view.pages["test"]))
+        controller.set_test_mode(not benchmark.active and not controller.quitting and view.testing)
 
     def test_action(action: Callable[[], None]) -> None:
         try:
@@ -338,27 +443,175 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             test_action(controller.schedule_notepad_send)
 
     def test_selection(event: Any = None) -> None:
-        controller.set_test_mode(view.notebook.select() == str(view.pages["test"]))
+        nonlocal last_speech_tab
+        if last_speech_tab != view.speech_tab and last_speech_tab in ("test", "calibration"):
+            controller.cancel_test()
+        last_speech_tab = view.speech_tab
+        if view.notebook.select() != str(view.pages["benchmark"]):
+            view.benchmark.models_window.withdraw()
+            if benchmark.active:
+                benchmark.leave()
+        controller.set_test_mode(
+            not benchmark.active and not controller.quitting
+            and root.state() in ("normal", "zoomed") and view.testing,
+        )
+        if not view.testing:
+            if review_view is not None:
+                review_view.close()
+        if view.speech_tab != "calibration":
+            if calibration_view is not None:
+                calibration_view.close()
+        else:
+            if calibration is None or not calibration.active:
+                open_review(True)
 
     def window_hidden(event: Any) -> None:
         if event.widget is root:
             controller.set_test_mode(False)
+            view.benchmark.models_window.withdraw()
+            benchmark.leave()
+            if review_view is not None:
+                review_view.close()
+            if calibration_view is not None:
+                calibration_view.close()
+
+    def window_shown(event: Any) -> None:
+        if event.widget is root and not controller.quitting:
+            test_selection()
+
+    def open_review(training: bool = False) -> None:
+        nonlocal review_store, review_view, calibration_view, calibration
+        from dosbox_voice.calibration import CalibrationController
+        from dosbox_voice.failure_recordings import FailureRecordingError, FailureRecordingStore
+        from dosbox_voice.review_ui import CalibrationWindow, FailureReviewWindow
+
+        try:
+            if calibration is not None and calibration.active:
+                raise PreviewError("Stop the active calibration before opening another review.")
+            if review_store is None:
+                review_store = FailureRecordingStore()
+            if training:
+                if calibration_view is None:
+                    calibration = CalibrationController(controller, review_store)
+                    calibration_view = CalibrationWindow(root, calibration, parent=view.speech_pages["calibration"])
+                calibration.profile = controller.config.transcription
+                calibration_view.open()
+            else:
+                if review_view is None:
+                    review_view = FailureReviewWindow(root, controller, review_store)
+                review_view.open()
+        except (FailureRecordingError, PreviewError) as exc:
+            logging.getLogger(__name__).exception("Could not open recording review")
+            messagebox.showerror("Recording review", str(exc), parent=root)
 
     view.notebook.bind("<<NotebookTabChanged>>", test_selection, add="+")
+    view.speech_notebook.bind("<<NotebookTabChanged>>", test_selection, add="+")
     root.bind("<Unmap>", window_hidden, add="+")
+    root.bind("<Map>", window_shown, add="+")
     view.record_test_button.configure(command=lambda: test_action(controller.record_test))
     view.stop_test_button.configure(command=lambda: test_action(controller.stop_test))
     view.send_test_button.configure(command=send_test)
     view.cancel_send_button.configure(command=controller.cancel_send)
+    view.review_button.configure(command=open_review)
+
+    def benchmark_action(action: Callable[[], None]) -> None:
+        try:
+            action()
+        except (BenchmarkError, TrayError) as exc:
+            messagebox.showerror("Benchmark could not run", str(exc), parent=root)
+
+    def start_benchmark() -> None:
+        if messagebox.askokcancel(
+            "Start local benchmark",
+            f"Gameplay voice input will stop. Recordings will stay on this PC beneath:\n"
+            f"{benchmark.root}\n\nUse Delete recordings to remove an opened set. "
+            "No keys will be sent and no models will be downloaded by starting. Continue?",
+            parent=root,
+        ):
+            benchmark_action(benchmark.enter)
+
+    def read_benchmark_automatically() -> None:
+        if not benchmark.active and not messagebox.askokcancel(
+            "Read benchmark prompts automatically",
+            f"Gameplay voice input will stop. After a countdown, read each displayed prompt "
+            "and pause for 1.5 seconds. Recording, saving, and advancement are automatic.\n\n"
+            f"Recordings stay on this PC beneath:\n{benchmark.root}\n\n"
+            "Pause reading discards an unfinished clip. No keys are sent or models downloaded. Continue?",
+            parent=root,
+        ):
+            return
+        benchmark_action(benchmark.begin_wizard)
+
+    def open_benchmark() -> None:
+        directory = filedialog.askdirectory(
+            title="Open a saved benchmark corpus", initialdir=str(benchmark.root), parent=root,
+        )
+        if directory:
+            benchmark_action(lambda: benchmark.open_corpus(Path(directory)))
+
+    def delete_benchmark() -> None:
+        if benchmark.corpus is not None and messagebox.askokcancel(
+            "Delete benchmark recordings",
+            f"Permanently delete the recordings and manifest in:\n{benchmark.corpus.directory}\n\n"
+            "Model caches and reports exported elsewhere will not be deleted.",
+            parent=root,
+        ):
+            benchmark_action(benchmark.delete_corpus)
+
+    def prepare_benchmark() -> None:
+        from dosbox_voice.benchmark_models import profile_for
+        keys = view.benchmark.keys()
+        names = "\n".join(profile_for(key).label for key in keys)
+        if keys and messagebox.askokcancel(
+            "Prepare benchmark models",
+            f"Explicitly download/verify these benchmark profiles?\n\n{names}\n\n"
+            "New models may require optional benchmark dependencies and substantial downloads. "
+            "Gameplay configuration and its preparation marker will not change.",
+            parent=root,
+        ):
+            benchmark_action(lambda: benchmark.prepare(keys))
+
+    def compare_benchmark() -> None:
+        from dosbox_voice.benchmark_models import profile_for
+        profiles = [profile_for(key) for key in view.benchmark.keys()]
+        benchmark_action(lambda: benchmark.compare(
+            profiles, quick=view.benchmark.mode.get() == "Quick: 1 pass",
+        ))
+
+    def export_benchmark() -> None:
+        if benchmark.report is None:
+            return
+        filename = filedialog.asksaveasfilename(
+            title="Export benchmark report", defaultextension=".json",
+            filetypes=(("JSON report", "*.json"), ("CSV details", "*.csv")), parent=root,
+        )
+        if filename:
+            benchmark_action(lambda: export_report(Path(filename), benchmark.report))
+
+    for key, action in {
+        "start": start_benchmark, "new": lambda: benchmark_action(benchmark.new_corpus),
+        "wizard": read_benchmark_automatically, "pause_wizard": benchmark.pause_wizard,
+        "open": open_benchmark, "delete": delete_benchmark,
+        "previous": lambda: benchmark_action(lambda: benchmark.select_prompt(benchmark.index - 1)),
+        "next": lambda: benchmark_action(lambda: benchmark.select_prompt(benchmark.index + 1)),
+        "record": lambda: benchmark_action(benchmark.record),
+        "stop": lambda: benchmark_action(benchmark.stop),
+        "play": lambda: benchmark_action(benchmark.playback),
+        "accept": lambda: benchmark_action(lambda: benchmark.accept(view.benchmark.reference.get())),
+        "prepare": prepare_benchmark, "compare": compare_benchmark, "cancel": benchmark.cancel,
+        "refresh": lambda: benchmark_action(view.benchmark.refresh), "export": export_benchmark,
+    }.items():
+        for button in view.benchmark.action_buttons[key]:
+            button.configure(command=action)
 
     def save() -> None:
         nonlocal original, persisted
         if controller.quitting:
             return
-        if controller.preparing:
+        if controller.preparing or benchmark.active:
             messagebox.showerror(
                 "Model preparation in progress",
-                "Wait for model preparation to finish before changing settings.", parent=root,
+                "Wait for model preparation or leave Benchmark before changing settings.", parent=root,
             )
             return
         try:
@@ -391,7 +644,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         restart_saved_runtime()
 
     def prepare_model() -> None:
-        if controller.preparing:
+        if controller.preparing or benchmark.active:
             return
         if messagebox.askokcancel(
             "Prepare saved model",
@@ -405,7 +658,10 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
                 view.feedback.set("Saved. Preparing model before restarting voice input...")
 
     def restart_saved_runtime() -> None:
-        if WhisperModelManager(persisted.transcription).has_preparation_marker():
+        if benchmark.active:
+            messagebox.showerror("Benchmark active", "Leave Benchmark before restarting voice input.", parent=root)
+            return
+        if create_model_manager(persisted.transcription).has_preparation_marker():
             controller.restart(effective_config(persisted))
             if not view.dirty:
                 view.feedback.set("Saved. Restarting voice input...")
@@ -417,6 +673,9 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             prepare_model()
 
     def quit_app() -> None:
+        if calibration is not None:
+            calibration.cancel()
+        benchmark.leave()
         controller.quit()
         show_settings()
         status.set("Stopping - waiting for current model work/input to finish...")
@@ -499,13 +758,19 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
                 continue
             if command == "settings":
                 show_settings()
-            elif command == "pause":
+            elif command == "pause" and not benchmark.active:
                 controller.toggle_pause()
-            elif command == "restart" and not controller.preparing:
+            elif command == "restart" and not controller.preparing and not benchmark.active:
                 restart_saved_runtime()
             elif command == "quit":
                 quit_app()
         messages = controller.poll() if tray_ready.is_set() else []
+        was_benchmark_active = benchmark.active
+        messages.extend(benchmark.poll())
+        if was_benchmark_active and not benchmark.active and not controller.quitting:
+            controller.set_test_mode(
+                root.state() in ("normal", "zoomed") and view.testing,
+            )
         if messages:
             log.configure(state="normal")
             log.insert("end", "\n".join(messages) + "\n")
@@ -517,7 +782,10 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             for message in messages:
                 if message.startswith("ERROR:"):
                     show_settings()
-                    view.select("test" if controller.preview_mode.is_set() else "activity")
+                    view.select(
+                        "benchmark" if benchmark.active else
+                        "test" if controller.preview_mode.is_set() else "activity",
+                    )
                     messagebox.showerror("DOSBox Voice", message, parent=root)
         current_status = controller.status
         if not tray_ready.is_set():
@@ -547,17 +815,32 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
                     view.feedback.set("Settings saved. Voice input failed. Review the error in Activity.")
                 elif controller.status == "Model preparation required":
                     view.feedback.set("Saved. Voice input stopped. Prepare saved model to continue.")
-        busy = controller.preparing or controller.quitting
+        if calibration is not None:
+            calibration.poll()
+            calibration_view.update()
+        if review_view is not None and review_view.window.winfo_viewable():
+            from dosbox_voice.review_ui import review_action
+
+            review_action(review_view.window, review_view.update)
+        calibrating = calibration is not None and calibration.active
+        busy = controller.preparing or controller.quitting or benchmark.active or calibrating
         view.save_button.state(["disabled"] if busy else ["!disabled"])
         view.prepare_button.state(["disabled"] if busy else ["!disabled"])
-        view.pause_button.state(["disabled"] if controller.quitting else ["!disabled"])
+        view.reload_button.state(["disabled"] if busy else ["!disabled"])
+        view.pause_button.state(["disabled"] if controller.quitting or benchmark.active else ["!disabled"])
+        view.benchmark.update(
+            benchmark, startup_ready=tray_ready.is_set() and not startup_pending
+            and not controller.preparing and not controller.quitting,
+        )
         view.update_test(
             controller.config, state=controller.test_state, message=controller.test_message,
             preview=controller.latest_preview,
-            ready=controller.status == "Ready" and not controller.pause_event.is_set(),
+            ready=controller.status == "Ready" and not controller.pause_event.is_set() and not calibrating,
             pending_send=controller.send_pending,
         )
-        if controller.quitting and controller.worker is None:
+        for button in (view.review_button,):
+            button.state(["disabled"] if calibrating or controller.quitting or benchmark.active else ["!disabled"])
+        if controller.quitting and controller.worker is None and not benchmark.active:
             root.quit()
             return
         root.after(100, tick)

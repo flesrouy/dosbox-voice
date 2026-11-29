@@ -71,7 +71,10 @@ def run_desktop(argv: list[str] | None = None) -> int:
             f"Open this log for the startup error:\n{path}", error=True,
         )
     elif "--console" not in args and any(
-        flag in args for flag in ("--check-config", "--prepare-model", "--version", "--help", "-h")
+        flag in args for flag in (
+            "--check-config", "--prepare-model", "--check-benchmark-runtimes",
+            "--version", "--help", "-h",
+        )
     ):
         show_message(path.read_text(encoding="utf-8")[-1800:], error=False)
     return result

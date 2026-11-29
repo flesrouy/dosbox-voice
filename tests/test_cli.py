@@ -1,4 +1,5 @@
 from pathlib import Path
+import pytest
 
 from dosbox_voice import cli
 from dosbox_voice.transcription import PreparedModel, TranscriptionError
@@ -87,3 +88,19 @@ def test_tray_failure_returns_nonzero(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(tray, "run_tray", fail)
     assert cli.main(["--config", str(tmp_path / "config.toml")]) == 1
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_benchmark_runtime_check_never_loads_config_or_starts_voice_input(monkeypatch, failed):
+    from dosbox_voice import benchmark_models
+    from dosbox_voice.benchmark import BenchmarkError
+
+    def check(keys):
+        assert keys == ["tiny.en-beam1", "rumble", "moonshine-small"]
+        if failed:
+            raise BenchmarkError("Missing packaged runtime: torch")
+
+    monkeypatch.setattr(benchmark_models, "verify_runtimes", check)
+    monkeypatch.setattr(cli, "load_config", lambda *a: pytest.fail("must not load/save configuration"))
+    monkeypatch.setattr(cli, "VoiceApp", lambda *a: pytest.fail("must not initialize voice input"))
+    assert cli.main(["--console", "--check-benchmark-runtimes"]) == (1 if failed else 0)
