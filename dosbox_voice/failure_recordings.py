@@ -19,6 +19,7 @@ import tomlkit
 from dosbox_voice.audio import AudioClip
 from dosbox_voice.benchmark import score, words
 from dosbox_voice.configuration import ConfigError, TranscriptionConfig, parse_config_text
+from dosbox_voice.tempo_diagnostics import TempoLabel
 
 
 class FailureRecordingError(RuntimeError):
@@ -33,6 +34,8 @@ class FailureRecording:
     error: str = ""
     reference: str = ""
     key: str | None = None
+    tempo: TempoLabel | None = None
+    needs_review: bool = False
 
 
 def recording_diagnostics(clip: AudioClip) -> str:
@@ -97,7 +100,9 @@ class FailureRecordingStore:
             data = json.loads(path.read_text(encoding="utf-8"))
             if (
                 not isinstance(data, dict) or data.get("schema") != 1 or data.get("key") != key
-                or not isinstance(data.get("reference"), str) or not words(data["reference"])
+                or not isinstance(data.get("reference"), str)
+                or type(data.get("needs_review", False)) is not bool
+                or (data["reference"] != "" if data.get("needs_review", False) else not words(data["reference"]))
                 or len(data["reference"]) > 1000 or not isinstance(data.get("transcript"), str)
                 or len(data["transcript"]) > 8000 or not isinstance(data.get("error"), str)
                 or not isinstance(data.get("sha256"), str)
@@ -106,6 +111,8 @@ class FailureRecordingStore:
             ):
                 raise FailureRecordingError(f"Invalid recording metadata: {key}")
             parse_config_text(tomlkit.dumps({"transcription": data["profile"]}))
+            if data.get("tempo") is not None:
+                TempoLabel.parse(data["tempo"])
             for result in data["results"]:
                 if (
                     not isinstance(result, dict) or not isinstance(result.get("transcript"), str)
@@ -147,23 +154,36 @@ class FailureRecordingStore:
             samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
             profile = parse_config_text(tomlkit.dumps({"transcription": data["profile"]})).transcription
             return FailureRecording(AudioClip(samples, rate, count / rate), data["transcript"], profile,
-                                    data["error"], data["reference"], key)
+                                    data["error"], data["reference"], key,
+                                    TempoLabel.parse(data["tempo"]) if data.get("tempo") is not None else None,
+                                    data.get("needs_review", False))
         except (OSError, wave.Error, EOFError) as exc:
             raise FailureRecordingError(f"Could not load recording: {exc}") from exc
 
-    def save(self, recording: FailureRecording, reference: str) -> str:
+    def save(self, recording: FailureRecording, reference: str, *, needs_review: bool = False) -> str:
         reference = reference.strip()
-        if not words(reference) or len(reference) > 1000:
+        if type(needs_review) is not bool or (reference != "" if needs_review else not words(reference)) or len(reference) > 1000:
             raise FailureRecordingError("Enter the words you actually said (at most 1000 characters).")
         recording_diagnostics(recording.clip)
+        tempo = asdict(recording.tempo) if recording.tempo is not None else None
+        if tempo is not None:
+            try:
+                TempoLabel.parse(tempo)
+            except ValueError as exc:
+                raise FailureRecordingError(str(exc)) from exc
         duration = len(recording.clip.samples) / recording.clip.sample_rate
         if duration > 60:
             raise FailureRecordingError("Failure examples must be at most 60 seconds.")
         if recording.key is not None:
             self.load(recording.key)
             data = self.metadata(recording.key)
-            if data["reference"] != reference:
+            if tempo is not None and tempo != data.get("tempo"):
+                raise FailureRecordingError("Existing audio cannot be relabeled as a different tempo attempt.")
+            if needs_review:
+                raise FailureRecordingError("An existing reviewed example cannot be changed into an unlabeled miss.")
+            if data["reference"] != reference or data.get("needs_review", False):
                 data["reference"], data["results"] = reference, []
+                data["needs_review"] = False
                 self._write(self._paths(recording.key)[0], data)
             return recording.key
         key = uuid.uuid4().hex
@@ -181,6 +201,8 @@ class FailureRecordingStore:
                 "reference": reference, "transcript": recording.transcript,
                 "error": recording.error, "profile": asdict(recording.profile),
                 "sha256": hashlib.sha256(audio_path.read_bytes()).hexdigest(), "results": [],
+                **({"tempo": tempo} if tempo is not None else {}),
+                **({"needs_review": True} if needs_review else {}),
             })
         except (OSError, wave.Error, FailureRecordingError) as exc:
             audio_path.unlink(missing_ok=True)
@@ -209,7 +231,10 @@ class FailureRecordingStore:
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             folder.mkdir(parents=True, exist_ok=True)
-            key = hashlib.sha256(report["profile"]["model"].encode("utf-8")).hexdigest()
+            identity = report["profile"]["model"]
+            if report["profile"].get("rumble_adapter"):
+                identity += ":" + report["profile"]["rumble_adapter"]
+            key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
             self._write(folder / f"{key}.json", report)
         except OSError as exc:
             raise FailureRecordingError(f"Could not save calibration progress: {exc}") from exc
@@ -224,6 +249,8 @@ class FailureRecordingStore:
 
     def save_calibration_session(self, profile: TranscriptionConfig, game: str, goal: str, data: dict[str, Any]) -> None:
         path = self._progress_path(profile, game, goal)
+        if len(json.dumps(data, allow_nan=False).encode("utf-8")) > 2_000_000:
+            raise FailureRecordingError("Calibration progress exceeds its size limit. Start a new collection.")
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -233,6 +260,15 @@ class FailureRecordingStore:
 
     def load_calibration_session(self, profile: TranscriptionConfig, game: str, goal: str) -> dict[str, Any] | None:
         path = self._progress_path(profile, game, goal)
+        if not path.exists() and not profile.rumble_adapter:
+            legacy_profile = asdict(profile)
+            legacy_profile.pop("rumble_adapter")
+            identity = json.dumps([legacy_profile, game, goal], sort_keys=True)
+            legacy = path.parent / f"session-{hashlib.sha256(identity.encode('utf-8')).hexdigest()}.json"
+            if legacy.is_symlink():
+                raise FailureRecordingError("Calibration progress must not be a symbolic link.")
+            if legacy.exists():
+                path = legacy
         try:
             if path.stat().st_size > 2_000_000:
                 raise FailureRecordingError("Calibration progress exceeds the size limit.")

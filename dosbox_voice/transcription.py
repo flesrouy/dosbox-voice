@@ -303,12 +303,15 @@ class AlternativeModelManager:
             return self._adapter_factory(self._config.model)
         from dosbox_voice.benchmark_models import create_adapter
 
-        return create_adapter(
+        adapter = create_adapter(
             self._config.model, **({"context": self._config.context} if self._config.context else {}),
         )
+        if self._config.rumble_adapter:
+            adapter.adapter_id = self._config.rumble_adapter
+        return adapter
 
     def has_preparation_marker(self) -> bool:
-        if self._adapter_factory is None:
+        if self._adapter_factory is None and not self._config.rumble_adapter:
             from dosbox_voice.benchmark_models import readiness
 
             return readiness(self._config.model).can_compare
@@ -316,7 +319,11 @@ class AlternativeModelManager:
         try:
             adapter.check_ready()
             return True
-        except RuntimeError:
+        except (RuntimeError, OSError, ValueError) as exc:
+            if self._config.rumble_adapter:
+                raise TranscriptionError(f"Trained Rumble readiness failed: {exc}") from exc
+            if not isinstance(exc, RuntimeError):
+                raise
             return False
         finally:
             adapter.close()
@@ -466,6 +473,7 @@ class CalibratedTranscriber:
                 recording = store.load(key)
                 if (
                     recording.profile.model != self._config.model
+                    or recording.profile.rumble_adapter != self._config.rumble_adapter
                     or recording.profile.language != self._config.language or recording.error
                 ):
                     continue

@@ -15,6 +15,7 @@ class HotkeyEventKind(Enum):
     PRESSED = "pressed"
     RELEASED = "released"
     ERROR = "error"
+    FLAG_MISS = "flag_miss"
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class GlobalPushToTalk:
         *,
         suppress: bool,
         keyboard_module: Any = None,
+        flag_miss: str = "",
     ) -> None:
         self._combination = combination
         self._suppress = suppress
@@ -39,6 +41,9 @@ class GlobalPushToTalk:
         self._enabled = True
         self._latched = False
         self._lock = threading.Lock()
+        self._flag_miss = flag_miss
+        self._flag_hook: Any = None
+        self._flag_latched = False
 
     def install(self) -> None:
         if self._hook is not None:
@@ -54,6 +59,8 @@ class GlobalPushToTalk:
         try:
             parsed = keyboard.parse_hotkey(self._combination)
             self._keyboard = keyboard
+            if self._flag_miss:
+                validate_miss_key(self._combination, self._flag_miss, keyboard)
             if self._suppress:
                 self._require_suppressible_single_key(parsed)
                 self._hook = keyboard.hook_key(
@@ -65,6 +72,10 @@ class GlobalPushToTalk:
                 self._hook = keyboard.hook(
                     self._handle_combination_event,
                     suppress=False,
+                )
+            if self._flag_miss:
+                self._flag_hook = keyboard.hook_key(
+                    self._flag_miss, self._handle_flag_event, suppress=True,
                 )
         except HotkeyError:
             raise
@@ -86,13 +97,27 @@ class GlobalPushToTalk:
                 self._drain_events()
 
     def close(self) -> None:
-        hook = self._hook
-        self._hook = None
-        if hook is not None and self._keyboard is not None:
-            try:
-                self._keyboard.unhook(hook)
-            except Exception as exc:
-                raise HotkeyError(f"Could not remove the global hotkey hook: {exc}") from exc
+        failures = []
+        for attribute in ("_hook", "_flag_hook"):
+            hook = getattr(self, attribute)
+            setattr(self, attribute, None)
+            if hook is not None and self._keyboard is not None:
+                try:
+                    self._keyboard.unhook(hook)
+                except Exception as exc:
+                    failures.append(str(exc))
+        if failures:
+            raise HotkeyError("Could not remove the global hotkey hook: " + "; ".join(failures))
+
+    def _handle_flag_event(self, event: Any) -> None:
+        if event.event_type not in (self._keyboard.KEY_DOWN, self._keyboard.KEY_UP):
+            self._events.put(HotkeyEvent(HotkeyEventKind.ERROR, "Unexpected miss-hotkey event."))
+            return
+        pressed = event.event_type == self._keyboard.KEY_DOWN
+        with self._lock:
+            previous, self._flag_latched = self._flag_latched, pressed
+        if pressed and not previous:
+            self._events.put(HotkeyEvent(HotkeyEventKind.FLAG_MISS))
 
     def _handle_suppressed_key_event(self, event: Any) -> None:
         event_type = getattr(event, "event_type", None)
@@ -130,11 +155,16 @@ class GlobalPushToTalk:
         require_suppressible_single_key(self._combination, parsed)
 
     def _drain_events(self) -> None:
+        retained = []
         while True:
             try:
-                self._events.get_nowait()
+                event = self._events.get_nowait()
+                if event.kind is HotkeyEventKind.FLAG_MISS:
+                    retained.append(event)
             except queue.Empty:
-                return
+                break
+        for event in retained:
+            self._events.put(event)
 
 
 def require_suppressible_single_key(combination: str, parsed: Any) -> None:
@@ -161,3 +191,18 @@ def validate_hotkey(combination: str, *, suppress: bool) -> None:
         raise HotkeyError(f"Could not parse global hotkey {combination!r}: {exc}") from exc
     if suppress:
         require_suppressible_single_key(combination, parsed)
+
+
+def validate_miss_key(combination: str, flag_miss: str, keyboard: Any = None) -> None:
+    if not flag_miss:
+        return
+    if keyboard is None:
+        import keyboard
+    try:
+        recording = keyboard.parse_hotkey(combination)
+        flagged = keyboard.parse_hotkey(flag_miss)
+    except (ValueError, KeyError) as exc:
+        raise HotkeyError(f"Could not parse miss hotkey {flag_miss!r}: {exc}") from exc
+    require_suppressible_single_key(flag_miss, flagged)
+    if set(flagged[0][0]) & {code for step in recording for key in step for code in key}:
+        raise HotkeyError("The miss hotkey must not overlap the recording shortcut. Choose a different single key.")

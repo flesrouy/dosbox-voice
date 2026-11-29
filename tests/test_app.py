@@ -45,6 +45,98 @@ class FakeHotkey:
         self.calls.append("hotkey-close")
 
 
+def test_flag_last_utterance_retains_raw_audio_and_deduplicates(tmp_path, monkeypatch):
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecordingStore
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    samples = np.full(16000, 0.15, dtype=np.float32)
+
+    class Recorder:
+        recording = True
+
+        def stop(self):
+            self.recording = False
+            return AudioClip(samples, 16000, 1)
+
+    output, flagged, typed = [], [], []
+    decoder = SimpleNamespace(transcribe=lambda audio: "open the damaged gate", raw_transcript="open the damage gate")
+    app = VoiceApp(
+        AppConfig(), recorder=Recorder(), transcriber=decoder,
+        hotkey=SimpleNamespace(set_enabled=lambda _: None),
+        guard=SimpleNamespace(require_allowed=lambda: SimpleNamespace(executable="notepad.exe", pid=1)),
+        output=output.append, on_flagged=flagged.append,
+    )
+    app._injector = SimpleNamespace(inject=lambda *args: typed.append(args))
+    app._finish_recording()
+    assert len(typed) == 1
+    app._recorder.recording = True
+    app._flag_last_recording()
+    app._flag_last_recording()
+    store = FailureRecordingStore()
+    assert len(store.keys()) == 1 and len(typed) == 1 and app._recorder.recording
+    recording = store.load(store.keys()[0])
+    assert recording.transcript == "open the damage gate" and recording.needs_review
+    assert recording.reference == "" and flagged[-1].key == recording.key
+    assert np.allclose(recording.clip.samples, samples, atol=1 / 32768)
+
+
+def test_confirmation_pause_waits_for_capture_and_processing_and_rearms_hotkey():
+    enabled = []
+    recorder = SimpleNamespace(recording=True, start=lambda: pytest.fail("Confirmation must block new capture"))
+    app = VoiceApp(AppConfig(), recorder=recorder, transcriber=SimpleNamespace(),
+                   hotkey=SimpleNamespace(set_enabled=enabled.append))
+    assert not app.pause_for_review()
+    recorder.recording = False
+    app._processing = True
+    assert not app.pause_for_review()
+    app._processing = False
+    assert app.pause_for_review()
+    app._start_recording()
+    assert app._review_pause.is_set() and enabled == [False]
+    app.resume_after_review()
+    assert not app._review_pause.is_set() and enabled[-1] is True
+    assert app.pause_for_review()
+    app._pause_event.set()
+    app.resume_after_review()
+    assert enabled[-1] is False
+
+
+@pytest.mark.parametrize("blocked", ["empty", "paused", "calibration", "foreground", "disk"])
+def test_flagging_failures_are_visible_without_typing(tmp_path, monkeypatch, blocked):
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingStore
+    from dosbox_voice.foreground import ForegroundError
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    output = []
+    app = VoiceApp(
+        AppConfig(), recorder=FakeRecorder(), transcriber=SimpleNamespace(),
+        hotkey=SimpleNamespace(), output=output.append,
+        guard=SimpleNamespace(require_allowed=lambda: None),
+    )
+    if blocked != "empty":
+        app._last_recording = FailureRecording(AudioClip(np.full(16000, 0.1), 16000, 1), "text", AppConfig().transcription)
+    if blocked == "paused":
+        app._pause_event.set()
+    elif blocked == "calibration":
+        app._automatic_recording.set()
+    elif blocked == "foreground":
+        def reject():
+            raise ForegroundError("Not allowed")
+        app._guard.require_allowed = reject
+    elif blocked == "disk":
+        from dosbox_voice.failure_recordings import FailureRecordingError
+        def reject_save(*args, **kwargs):
+            raise FailureRecordingError("Disk full")
+        monkeypatch.setattr(FailureRecordingStore, "save", reject_save)
+    app._flag_last_recording()
+    assert output[-1].startswith("ERROR: Could not flag")
+    assert not FailureRecordingStore().keys()
+
+
 def test_model_load_and_warm_finish_before_hotkey_install() -> None:
     calls: list[str] = []
     output: list[str] = []

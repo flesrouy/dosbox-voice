@@ -16,7 +16,8 @@ from dosbox_voice.configuration import AppConfig, ConfigError, parse_config_text
 from dosbox_voice.hotkey import HotkeyError
 from dosbox_voice.mapping import SequenceParseError
 from dosbox_voice.settings import build_settings_text, save_settings
-from dosbox_voice.transcription import create_model_manager, prepare_configured_model
+from dosbox_voice.transcription import TranscriptionError, create_model_manager, prepare_configured_model
+from dosbox_voice.rumble_training import TrainingError
 from dosbox_voice.benchmark import BenchmarkError, export_report
 from dosbox_voice.benchmark_controller import BenchmarkController
 
@@ -47,6 +48,8 @@ class RuntimeController:
         self.latest_preview: SpeechPreview | None = None
         self.last_recording: Any = None
         self.recording_events: queue.Queue[Any] = queue.Queue()
+        self.flagged_keys: queue.Queue[str] = queue.Queue()
+        self.review_pause_event = threading.Event()
         self.recording_revision = 0
         self.recording_started_revision = 0
         self.current_app: Any = None
@@ -73,7 +76,7 @@ class RuntimeController:
         self._benchmark_status = "Stopped"
 
     def suspend_for_benchmark(self) -> None:
-        if self.preparing or self.quitting:
+        if self.preparing or self.quitting or self.benchmark_active:
             raise TrayError("Wait for preparation/shutdown before starting a benchmark.")
         self._benchmark_restore = self._pending == "run" or (
             self.worker is not None and self._operation == "run" and not self._failed
@@ -115,6 +118,16 @@ class RuntimeController:
         self.stop_event.set()
         self._clear_preview()
         self.status = "Stopping" if self.worker is not None else "Model preparation required"
+
+    def reject_model(self, config: AppConfig, message: str) -> None:
+        self.config = config
+        self._pending = None
+        self._preparation_required = False
+        self._failed = True
+        self.stop_event.set()
+        self._clear_preview()
+        self.status = "Error"
+        self.events.put(("error", f"ERROR: {message}"))
 
     def toggle_pause(self) -> None:
         self.cancel_replay()
@@ -167,6 +180,13 @@ class RuntimeController:
             self.recording_revision += 1
         self._poll_preview()
         return messages
+
+    def receive_flagged(self, recording: Any) -> None:
+        if recording.key is None:
+            raise PreviewError("Flagged audio must be saved before confirmation.")
+        self.recording_events.put(recording)
+        if recording.needs_review:
+            self.flagged_keys.put(recording.key)
 
     def set_test_mode(self, active: bool) -> None:
         if active == self.preview_mode.is_set():
@@ -341,6 +361,8 @@ class RuntimeController:
                         on_recording=lambda clip, text, error: self.recording_events.put(
                             FailureRecording(clip, text, config.transcription, error),
                         ),
+                        on_flagged=self.receive_flagged,
+                        review_pause=self.review_pause_event,
                     )
                     self.current_app.run()
             except Exception as exc:
@@ -425,7 +447,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         root.deiconify()
         root.lift()
         root.focus_force()
-        controller.set_test_mode(not benchmark.active and not controller.quitting and view.testing)
+        controller.set_test_mode(not controller.benchmark_active and not controller.quitting and view.testing)
 
     def test_action(action: Callable[[], None]) -> None:
         try:
@@ -452,7 +474,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             if benchmark.active:
                 benchmark.leave()
         controller.set_test_mode(
-            not benchmark.active and not controller.quitting
+            not controller.benchmark_active and not controller.quitting
             and root.state() in ("normal", "zoomed") and view.testing,
         )
         if not view.testing:
@@ -493,7 +515,10 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             if training:
                 if calibration_view is None:
                     calibration = CalibrationController(controller, review_store)
-                    calibration_view = CalibrationWindow(root, calibration, parent=view.speech_pages["calibration"])
+                    calibration_view = CalibrationWindow(
+                        root, calibration, parent=view.speech_bodies["calibration"],
+                        activate=lambda adapter_id: activate_trained(adapter_id),
+                    )
                 calibration.profile = controller.config.transcription
                 calibration_view.open()
             else:
@@ -608,7 +633,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         nonlocal original, persisted
         if controller.quitting:
             return
-        if controller.preparing or benchmark.active:
+        if controller.preparing or benchmark.active or (calibration is not None and calibration.training is not None):
             messagebox.showerror(
                 "Model preparation in progress",
                 "Wait for model preparation or leave Benchmark before changing settings.", parent=root,
@@ -633,8 +658,10 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
                     value = float(value)
                 values.setdefault(section, {})[key] = value
             text, updated = build_settings_text(original, values, phrases.get("1.0", "end-1c"))
+            if updated.transcription.rumble_adapter:
+                create_model_manager(updated.transcription).has_preparation_marker()
             save_settings(path, original, text)
-        except (ConfigError, HotkeyError, SequenceParseError, ValueError, tk.TclError) as exc:
+        except (ConfigError, HotkeyError, SequenceParseError, ValueError, tk.TclError, TrainingError, TranscriptionError, BenchmarkError) as exc:
             view.save_failed()
             messagebox.showerror("Settings not saved", str(exc), parent=root)
             return
@@ -642,6 +669,14 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         persisted = updated
         view.mark_saved()
         restart_saved_runtime()
+
+    def activate_trained(adapter_id: str) -> None:
+        if view.dirty:
+            raise ConfigError("Resolve unsaved settings before activating a trained Rumble version.")
+        if persisted.transcription.model != "rumble":
+            raise ConfigError("Select and save Rumble before activating its trained version.")
+        view.set_value("transcription", "rumble_adapter", adapter_id)
+        save()
 
     def prepare_model() -> None:
         if controller.preparing or benchmark.active:
@@ -661,7 +696,13 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         if benchmark.active:
             messagebox.showerror("Benchmark active", "Leave Benchmark before restarting voice input.", parent=root)
             return
-        if create_model_manager(persisted.transcription).has_preparation_marker():
+        try:
+            prepared = create_model_manager(persisted.transcription).has_preparation_marker()
+        except (TrainingError, TranscriptionError, BenchmarkError) as exc:
+            controller.reject_model(effective_config(persisted), str(exc))
+            view.select("transcription")
+            return
+        if prepared:
             controller.restart(effective_config(persisted))
             if not view.dirty:
                 view.feedback.set("Saved. Restarting voice input...")
@@ -686,6 +727,46 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
     view.pause_button.configure(command=controller.toggle_pause)
     root.bind("<Control-s>", lambda event: save())
     root.protocol("WM_DELETE_WINDOW", root.withdraw)
+    miss_confirmation = None
+    pending_misses: list[str] = []
+
+    def finish_miss_confirmation() -> None:
+        nonlocal miss_confirmation
+        miss_confirmation = None
+        controller.review_pause_event.clear()
+        if controller.current_app is not None:
+            controller.current_app.resume_after_review()
+
+    def confirm_flagged_miss() -> None:
+        nonlocal miss_confirmation
+        from dosbox_voice.failure_recordings import FailureRecordingError, FailureRecordingStore
+        from dosbox_voice.review_ui import MissConfirmationWindow
+
+        while not controller.flagged_keys.empty():
+            key = controller.flagged_keys.get_nowait()
+            if key not in pending_misses and (miss_confirmation is None or key != miss_confirmation.key):
+                pending_misses.append(key)
+        if (
+            miss_confirmation is not None or not pending_misses or controller.status != "Ready"
+            or controller.pause_event.is_set() or controller.send_pending
+            or controller.test_state in ("recording", "transcribing", "countdown", "sending")
+            or benchmark.active or calibration is not None and calibration.active
+        ):
+            return
+        if controller.current_app is not None and not controller.current_app.pause_for_review():
+            return
+        controller.review_pause_event.set()
+        key = pending_misses.pop(0)
+        try:
+            store = FailureRecordingStore()
+            if not store.load(key).needs_review:
+                finish_miss_confirmation()
+                return
+            miss_confirmation = MissConfirmationWindow(root, store, key, finish_miss_confirmation)
+        except (FailureRecordingError, tk.TclError) as exc:
+            finish_miss_confirmation()
+            logging.getLogger(__name__).exception("Could not open miss confirmation")
+            messagebox.showerror("Miss confirmation", f"Could not open confirmation: {exc}\nReview saved failures later.", parent=root)
 
     image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
@@ -758,9 +839,9 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
                 continue
             if command == "settings":
                 show_settings()
-            elif command == "pause" and not benchmark.active:
+            elif command == "pause" and not controller.benchmark_active:
                 controller.toggle_pause()
-            elif command == "restart" and not controller.preparing and not benchmark.active:
+            elif command == "restart" and not controller.preparing and not controller.benchmark_active:
                 restart_saved_runtime()
             elif command == "quit":
                 quit_app()
@@ -780,6 +861,12 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             log.see("end")
             log.configure(state="disabled")
             for message in messages:
+                if message.startswith("MISS FLAGGED:"):
+                    try:
+                        icon.notify(message, "DOSBox Voice")
+                    except (OSError, NotImplementedError) as exc:
+                        logging.getLogger(__name__).exception("Could not show miss notification")
+                        messagebox.showerror("Miss saved; notification failed", str(exc), parent=root)
                 if message.startswith("ERROR:"):
                     show_settings()
                     view.select(
@@ -794,13 +881,14 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             current_status = "Stopping - waiting for current model work/input to finish..."
         if force_dry_run:
             current_status += " (--dry-run override active)"
-        status_key = (current_status, controller.pause_event.is_set(), controller.preview_mode.is_set())
+        previewing = controller.preview_mode.is_set() or controller.benchmark_active or view.testing
+        status_key = (current_status, controller.pause_event.is_set(), previewing)
         if status_key != last_status:
             view.update_runtime(
                 controller.status if not controller.quitting else "Stopping",
                 paused=controller.pause_event.is_set(),
                 dry_run=controller.config.injection.dry_run, forced=force_dry_run,
-                testing=controller.preview_mode.is_set(),
+                testing=previewing,
             )
             if controller.quitting:
                 status.set(current_status)
@@ -823,14 +911,14 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
 
             review_action(review_view.window, review_view.update)
         calibrating = calibration is not None and calibration.active
-        busy = controller.preparing or controller.quitting or benchmark.active or calibrating
+        busy = controller.preparing or controller.quitting or benchmark.active or calibrating or controller.review_pause_event.is_set()
         view.save_button.state(["disabled"] if busy else ["!disabled"])
         view.prepare_button.state(["disabled"] if busy else ["!disabled"])
         view.reload_button.state(["disabled"] if busy else ["!disabled"])
-        view.pause_button.state(["disabled"] if controller.quitting or benchmark.active else ["!disabled"])
+        view.pause_button.state(["disabled"] if controller.quitting or controller.benchmark_active or calibrating else ["!disabled"])
         view.benchmark.update(
             benchmark, startup_ready=tray_ready.is_set() and not startup_pending
-            and not controller.preparing and not controller.quitting,
+            and not controller.preparing and not controller.quitting and not calibrating,
         )
         view.update_test(
             controller.config, state=controller.test_state, message=controller.test_message,
@@ -840,7 +928,10 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         )
         for button in (view.review_button,):
             button.state(["disabled"] if calibrating or controller.quitting or benchmark.active else ["!disabled"])
+        confirm_flagged_miss()
         if controller.quitting and controller.worker is None and not benchmark.active:
+            if miss_confirmation is not None:
+                miss_confirmation.close()
             root.quit()
             return
         root.after(100, tick)

@@ -8,7 +8,7 @@ from typing import Any
 
 from dosbox_voice.app import validate_configured_mappings
 from dosbox_voice.configuration import AppConfig, ConfigError, parse_config_text
-from dosbox_voice.hotkey import validate_hotkey
+from dosbox_voice.hotkey import validate_hotkey, validate_miss_key
 
 
 def build_settings_text(
@@ -42,6 +42,7 @@ def build_settings_text(
     config = parse_config_text(text)
     validate_configured_mappings(config)
     validate_hotkey(config.hotkey.combination, suppress=config.hotkey.suppress)
+    validate_miss_key(config.hotkey.combination, config.hotkey.flag_miss)
     return text, config
 
 

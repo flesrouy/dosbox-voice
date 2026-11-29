@@ -10,6 +10,7 @@ from typing import Any
 from dosbox_voice.app import SpeechPreview
 from dosbox_voice.configuration import ALTERNATIVE_MODELS, AppConfig, TranscriptionConfig
 from dosbox_voice.mapping import describe_actions
+from dosbox_voice.guided_ui import configure_guided_styles, layout_actions, set_grid_visible, wrap_label
 
 
 PAGES = {
@@ -26,6 +27,7 @@ PAGES = {
 FIELD_COPY = {
     ("hotkey", "combination"): ("Recording shortcut", "Use a key such as f1, or a combination such as ctrl+alt+space."),
     ("hotkey", "suppress"): ("Keep the shortcut out of the game", "Block the shortcut's normal key event. Supports a single key only."),
+    ("hotkey", "flag_miss"): ("Flag last utterance as a miss", "Press f8 after a miss to save its audio for review. Use a different single key, or leave blank to disable. No training starts."),
     ("audio", "device"): ("Input device", "Leave blank for the Windows default. Otherwise enter a device name or number."),
     ("audio", "sample_rate"): ("Sample rate (Hz)", "16,000 Hz is recommended for speech recognition."),
     ("audio", "minimum_seconds"): ("Minimum recording (seconds)", "Clips shorter than this are discarded. Default: 0.15."),
@@ -37,6 +39,7 @@ FIELD_COPY = {
     ("transcription", "vad_filter"): ("Filter non-speech audio", "Whisper only. Usually unnecessary: push to talk already limits the recording."),
     ("transcription", "context"): ("Vocabulary hints", "Rumble only: game-specific names and words, not complete expected answers. Optional; at most 1000 characters."),
     ("transcription", "use_corrections"): ("Use learned command corrections", "Optional for every model. Exact learned misrecognitions are rewritten; free-form dictation can be affected. Ambiguous corrections are skipped. This does not train model weights."),
+    ("transcription", "rumble_adapter"): ("Trained Rumble version", "Validated local LoRA identifier from Calibration. Blank restores original Rumble. Changing versions isolates calibration/corrections; save to restart."),
     ("target", "allowed_executables"): ("Allowed executable filenames", "One executable filename per line. Exact filenames only; no wildcards or partial matches."),
     ("injection", "press_enter"): ("Submit after typing", "Append Enter unless the command already ends with an Enter key."),
     ("injection", "character_delay_ms"): ("Delay between characters (ms)", "Increase this if your emulator misses keystrokes. Default: 25."),
@@ -87,7 +90,10 @@ class SettingsView:
         self.pages: dict[str, ttk.Frame] = {}
         self.navigation: dict[str, ttk.Button] = {}
         self._baseline: tuple[Any, ...] | None = None
+        self._navigation_display: tuple[str, bool] | None = None
+        self._scroll_refreshes: dict[tk.Canvas, str] = {}
         self._configure_style()
+        configure_guided_styles(root)
         root.configure(background="#f4f6fa")
         left, top, available_width, available_height = desktop_work_area(root)
         width, height = min(820, available_width - 48), min(560, available_height - 96)
@@ -126,8 +132,8 @@ class SettingsView:
         self.status_label = ttk.Label(header, textvariable=self.status, style="Status.TLabel")
         self.status_label.grid(row=0, column=0, sticky="w")
         self.mode = ttk.Label(header, style="Muted.TLabel")
-        self.mode.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        header.bind("<Configure>", lambda event: self.mode.configure(wraplength=max(180, event.width - 40)))
+        self.mode.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        header.bind("<Configure>", lambda event: wrap_label(self.mode, max(180, event.width - 40)))
         self.pause_button = ttk.Button(header, text="Pause", name="pause", style="Secondary.TButton")
         self.pause_button.grid(row=0, column=1, padx=(12, 8))
         ttk.Button(
@@ -153,20 +159,40 @@ class SettingsView:
                 self.speech_notebook = ttk.Notebook(page, style="Benchmark.TNotebook")
                 self.speech_notebook.pack(fill="both", expand=True)
                 self.speech_pages = {}
-                for key, label in (("model", "Model"), ("test", "Test"), ("calibration", "Calibration")):
+                self.speech_headers = {}
+                self.speech_bodies = {}
+                for key, label, title_text, subtitle_text in (
+                    ("model", "Model", "Local speech recognition", "Balance accuracy and speed. Audio stays on this device."),
+                    ("test", "Test", "Test your speech", "Preview recognition and keystrokes before sending."),
+                    ("calibration", "Calibration", "Calibrate your speech", "Local analysis. No automatic recording or training."),
+                ):
                     tab = ttk.Frame(self.speech_notebook, style="Page.TFrame")
                     self.speech_notebook.add(tab, text=label)
                     self.speech_pages[key] = tab
-                page = self.speech_pages["model"]
-            heading = ttk.Label(page, text=title, style="Title.TLabel", wraplength=560)
-            heading.pack(anchor="w", fill="x")
-            description = ttk.Label(page, text=subtitle, style="Subtitle.TLabel", wraplength=560)
-            description.pack(
-                anchor="w", fill="x", pady=(6, 14),
-            )
-            page.bind("<Configure>", lambda event, labels=(heading, description): [
-                label.configure(wraplength=max(180, event.width - 40)) for label in labels
-            ])
+                    tab.columnconfigure(0, weight=1)
+                    tab.rowconfigure(1, weight=1)
+                    heading = ttk.Frame(tab, style="Page.TFrame", padding=(12, 4))
+                    heading.grid(row=0, column=0, sticky="ew")
+                    title_label = ttk.Label(heading, text=title_text, style="Guide.PageTitle.TLabel", wraplength=500)
+                    title_label.pack(anchor="w", fill="x")
+                    subtitle_label = ttk.Label(heading, text=subtitle_text, style="Guide.PageSubtitle.TLabel", wraplength=500)
+                    subtitle_label.pack(anchor="w", fill="x", pady=(4, 0))
+                    heading.bind("<Configure>", lambda event, labels=(title_label, subtitle_label): [
+                        wrap_label(label, max(180, event.width - 24)) for label in labels
+                    ])
+                    self.speech_headers[key] = heading
+                    body = ttk.Frame(tab, style="Guide.Card.TFrame", padding=12)
+                    body.grid(row=1, column=0, sticky="nsew", padx=12, pady=(4, 8))
+                    self.speech_bodies[key] = body
+                page = self.speech_bodies["model"]
+            else:
+                heading = ttk.Label(page, text=title, style="Title.TLabel", wraplength=560)
+                heading.pack(anchor="w", fill="x")
+                description = ttk.Label(page, text=subtitle, style="Subtitle.TLabel", wraplength=560)
+                description.pack(anchor="w", fill="x", pady=(6, 14))
+                page.bind("<Configure>", lambda event, labels=(heading, description): [
+                    wrap_label(label, max(180, event.width - 40)) for label in labels
+                ])
             if section in ("phrases", "activity", "test", "benchmark"):
                 continue
             card = self._scrolling_card(page)
@@ -184,9 +210,13 @@ class SettingsView:
                     style="Help.TLabel", wraplength=500,
                 )
                 preparation_help.pack(anchor="w", fill="x", pady=(6, 12))
-                preparation.bind("<Configure>", lambda event: preparation_help.configure(
-                    wraplength=max(180, event.width - 40),
-                ))
+                def wrap_preparation(event: tk.Event) -> None:
+                    wrap_label(preparation_help, max(180, event.width - 40))
+                    canvas = event.widget.master.master
+                    if isinstance(canvas, tk.Canvas):
+                        self._schedule_scrollregion(canvas)
+
+                preparation.bind("<Configure>", wrap_preparation)
                 self.prepare_button = ttk.Button(
                     preparation, text="Prepare saved model", name="prepare",
                     style="Secondary.TButton",
@@ -212,33 +242,54 @@ class SettingsView:
         self.phrases = self._text_editor(phrase_page, name="phrases", height=10)
         self.log = self._text_editor(self.pages["activity"], name="activity", height=10, read_only=True)
 
-        test_page = self.speech_pages["test"]
-        toolbar = ttk.Frame(test_page, style="Page.TFrame")
-        toolbar.pack(fill="x", pady=(0, 12))
-        self.record_test_button = ttk.Button(toolbar, text="Record test", style="Primary.TButton")
-        self.stop_test_button = ttk.Button(toolbar, text="Stop", style="Secondary.TButton")
-        self.send_test_button = ttk.Button(toolbar, text="Send to Notepad", style="Secondary.TButton")
-        self.cancel_send_button = ttk.Button(toolbar, text="Cancel send", style="Secondary.TButton")
-        self.review_button = ttk.Button(toolbar, text="Review failures...", style="Secondary.TButton")
-        test_buttons = (
-            self.record_test_button, self.stop_test_button,
-            self.send_test_button, self.cancel_send_button,
-            self.review_button,
+        self.test_card = self.speech_bodies["test"]
+        self.test_cue = tk.StringVar(value="Waiting for voice input to be ready.")
+        self.test_cue_label = ttk.Label(self.test_card, textvariable=self.test_cue, style="Guide.Cue.TLabel")
+        self.test_cue_label.pack(fill="x")
+        toolbar = ttk.Frame(self.test_card, style="Guide.Plain.TFrame")
+        toolbar.pack(fill="x", pady=(12, 12))
+        self.record_test_button = ttk.Button(toolbar, text="Record test", style="Guide.Primary.TButton")
+        self.stop_test_button = ttk.Button(toolbar, text="Stop", style="Guide.Secondary.TButton")
+        self.review_button = ttk.Button(toolbar, text="Review misses", style="Guide.Secondary.TButton")
+        for index, button in enumerate((self.record_test_button, self.stop_test_button, self.review_button)):
+            button.grid(row=0, column=index, sticky="w")
+        self.test_actions = toolbar
+        toolbar.bind("<Configure>", lambda event: layout_actions(
+            toolbar, [self.record_test_button, self.stop_test_button, self.review_button],
+        ))
+        send_area = ttk.Frame(self.test_card, style="Guide.Plain.TFrame")
+        send_area.pack(side="bottom", fill="x", pady=(12, 0))
+        self.test_send_hint = tk.StringVar()
+        hint = ttk.Label(send_area, textvariable=self.test_send_hint, style="Guide.Body.TLabel")
+        hint.pack(fill="x", pady=(0, 8))
+        send_actions = ttk.Frame(send_area, style="Guide.Plain.TFrame")
+        send_actions.pack(fill="x")
+        self.send_test_button = ttk.Button(send_actions, text="Send to Notepad", style="Guide.Secondary.TButton")
+        self.cancel_send_button = ttk.Button(send_actions, text="Cancel send", style="Guide.Secondary.TButton")
+        self.test_details_button = ttk.Button(
+            send_actions, text="Show details", style="Guide.Quiet.TButton", command=self._toggle_test_details,
         )
-        for index, button in enumerate(test_buttons):
-            button.grid(row=index // 2, column=index % 2, sticky="w", padx=(0, 8), pady=(0, 6))
-
-        def arrange_test_buttons(event: tk.Event) -> None:
-            columns = 4 if sum(button.winfo_reqwidth() + 8 for button in test_buttons) <= event.width else 2
-            for index, button in enumerate(test_buttons):
-                button.grid_configure(row=index // columns, column=index % columns)
-
-        toolbar.bind("<Configure>", arrange_test_buttons)
+        for index, button in enumerate((self.send_test_button, self.cancel_send_button, self.test_details_button)):
+            button.grid(row=0, column=index, sticky="w")
+        send_actions.bind("<Configure>", lambda event: layout_actions(
+            send_actions, [self.send_test_button, self.cancel_send_button, self.test_details_button],
+        ))
+        self.test_card.bind("<Configure>", lambda event: [
+            wrap_label(label, max(180, event.width - 28)) for label in (self.test_cue_label, hint)
+        ])
         self.test_output = self._text_editor(
-            test_page, name="test_preview", height=8, read_only=True, font=("Segoe UI", 10),
+            self.test_card, name="test_preview", height=4, read_only=True, font=("Segoe UI", 10),
         )
+        self.test_output.configure(background="#f4f7fb", highlightthickness=0)
+        self.test_output.master.configure(padding=0)
         self.test_output.tag_configure("error", foreground="#a82a2a")
         self.test_output.tag_configure("success", foreground="#176244")
+        self.test_output.tag_configure("heading", font=("Segoe UI", 10, "bold"))
+        self._test_details_expanded = False
+        self._test_summary_text = ""
+        self._test_detail_text = ""
+        self._test_message = ""
+        self._test_state = ""
         self._test_display: tuple[Any, ...] | None = None
         from dosbox_voice.benchmark_ui import BenchmarkView
         self.benchmark = BenchmarkView(self.pages["benchmark"])
@@ -272,6 +323,7 @@ class SettingsView:
         }
         self._alternate_selected = config.transcription.model in ALTERNATIVE_MODELS
         self._rumble_context = config.transcription.context if config.transcription.model == "rumble" else ""
+        self._rumble_adapter = config.transcription.rumble_adapter
         self._previous_model = config.transcription.model
         self._configure_model_controls()
         self.variables[("transcription", "model")].trace_add("write", self._configure_model_controls)
@@ -280,6 +332,8 @@ class SettingsView:
         self.speech_notebook.bind("<<NotebookTabChanged>>", self._sync_navigation)
         self.select("hotkey")
         self.update_runtime("Starting", paused=False, dry_run=config.injection.dry_run, forced=force_dry_run)
+        self.update_test(config, state="idle", message="Waiting for voice input to be ready.",
+                         preview=None, ready=False, pending_send=False)
 
     def _configure_style(self) -> None:
         style = ttk.Style(self.root)
@@ -317,6 +371,11 @@ class SettingsView:
                         font=("Segoe UI", 8), padding=0, borderwidth=0)
         style.map("Path.TButton", background=[("active", "#ffffff")], foreground=[("active", "#2563eb")])
         style.configure("Status.TLabel", background="#eaf1fc", foreground="#2458a0", padding=(12, 6), font=("Segoe UI", 10, "bold"))
+        for name, background, foreground in (
+            ("Ready", "#e5f5ed", "#176244"), ("Paused", "#fff2d9", "#825500"),
+            ("Error", "#fdeceb", "#a82a2a"),
+        ):
+            style.configure(f"{name}.Status.TLabel", background=background, foreground=foreground)
         style.configure("TEntry", padding=(8, 6), fieldbackground="#ffffff")
         style.configure("TCombobox", padding=(8, 6), fieldbackground="#ffffff")
         style.configure("Card.TCheckbutton", background="#ffffff", padding=(4, 4))
@@ -391,17 +450,30 @@ class SettingsView:
 
         def update_scrollbar(first: str, last: str) -> None:
             scrollbar.set(first, last)
-            if float(last) - float(first) >= 1:
+            visible = float(last) - float(first) < 1
+            if not visible and scrollbar.winfo_manager():
                 scrollbar.pack_forget()
-            else:
+            elif visible and not scrollbar.winfo_manager():
                 scrollbar.pack(side="right", fill="y", before=canvas)
 
         canvas.configure(yscrollcommand=update_scrollbar)
         card = ttk.Frame(canvas, style="Card.TFrame")
         card.columnconfigure(0, weight=1)
         window = canvas.create_window((0, 0), window=card, anchor="nw")
-        card.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        card.bind("<Configure>", lambda event: self._schedule_scrollregion(canvas))
+
+        def resize(event: tk.Event) -> None:
+            if int(float(canvas.itemcget(window, "width"))) != event.width:
+                canvas.itemconfigure(window, width=event.width)
+
+        def close(event: tk.Event) -> None:
+            if event.widget is canvas:
+                pending = self._scroll_refreshes.pop(canvas, None)
+                if pending is not None:
+                    canvas.after_cancel(pending)
+
+        canvas.bind("<Configure>", resize)
+        canvas.bind("<Destroy>", close)
 
         def scroll(event: tk.Event) -> str | None:
             if card.winfo_reqheight() > canvas.winfo_height():
@@ -417,6 +489,16 @@ class SettingsView:
 
         self.root.bind("<MouseWheel>", scoped_scroll, add="+")
         return card
+
+    def _schedule_scrollregion(self, canvas: tk.Canvas) -> None:
+        if canvas in self._scroll_refreshes:
+            return
+
+        def refresh() -> None:
+            self._scroll_refreshes.pop(canvas)
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        self._scroll_refreshes[canvas] = canvas.after_idle(refresh)
 
     def _field(self, card: ttk.Frame, section: str, key: str, value: Any, row: int) -> None:
         item = ttk.Frame(card, style="Card.TFrame", padding=(16, 12))
@@ -445,8 +527,18 @@ class SettingsView:
         placement = widget.master if isinstance(widget, tk.Text) else widget
         if not isinstance(widget, tk.Text):
             placement.grid(row=0, column=1, rowspan=2, sticky="ew", padx=(8, 0))
+        last_layout: tuple[bool, int] | None = None
+
         def arrange(event: tk.Event) -> None:
+            nonlocal last_layout
+            canvas = card.master
+            if isinstance(canvas, tk.Canvas):
+                self._schedule_scrollregion(canvas)
             stacked = isinstance(widget, tk.Text) or event.width < widget.winfo_reqwidth() + title_width + 64
+            wrap = max(140, event.width - (32 if stacked else widget.winfo_reqwidth() + 64))
+            if (stacked, wrap) == last_layout:
+                return
+            last_layout = (stacked, wrap)
             title_label.grid_configure(columnspan=2 if stacked else 1)
             help_label.grid_configure(columnspan=2 if stacked else 1, padx=(0, 0 if stacked else 22))
             placement.grid_configure(
@@ -454,14 +546,8 @@ class SettingsView:
                 columnspan=2 if stacked else 1, rowspan=1 if stacked else 2,
                 padx=(0, 0) if stacked else (8, 0), pady=(10, 0) if stacked else (0, 0),
             )
-            wrap = max(140, event.width - (32 if stacked else widget.winfo_reqwidth() + 64))
-            title_label.configure(wraplength=wrap)
-            help_label.configure(wraplength=wrap)
-            # Wrapping can shorten a scrolled-off card without a card Configure event.
-            canvas = card.master
-            if isinstance(canvas, tk.Canvas):
-                canvas.after_idle(lambda: canvas.configure(scrollregion=canvas.bbox("all")))
-
+            wrap_label(title_label, wrap)
+            wrap_label(help_label, wrap)
         item.bind("<Configure>", arrange)
         if not isinstance(widget, tk.Text):
             self.variables[(section, key)] = variable
@@ -528,6 +614,10 @@ class SettingsView:
         elif self._previous_model != "rumble":
             self.set_value("transcription", "context", self._rumble_context)
         self.controls[("transcription", "context")].state(["!disabled"] if model == "rumble" else ["disabled"])
+        if self._previous_model == "rumble":
+            self._rumble_adapter = self.get_value("transcription", "rumble_adapter")
+        self.set_value("transcription", "rumble_adapter", self._rumble_adapter if model == "rumble" else "")
+        self.controls[("transcription", "rumble_adapter")].state(["!disabled"] if model == "rumble" else ["disabled"])
         self._previous_model = model
         alternative = model in ALTERNATIVE_MODELS
         if alternative:
@@ -569,8 +659,12 @@ class SettingsView:
         return self.speech_tab in ("test", "calibration")
 
     def _sync_navigation(self, event: tk.Event | None = None) -> None:
+        signature = (self.notebook.select(), self.testing)
+        if signature == self._navigation_display:
+            return
+        self._navigation_display = signature
         benchmark = self.notebook.select() == str(self.pages["benchmark"])
-        if benchmark or self.testing:
+        if benchmark:
             left, top, width, height = desktop_work_area(self.root)
             self.root.minsize(
                 min(self._benchmark_minimum[0], width - 48),
@@ -584,12 +678,7 @@ class SettingsView:
                     self.root.geometry(f"+{x}+{y}")
         else:
             self.root.minsize(*self._normal_minimum)
-        if self.testing:
-            self.footer.grid_remove()
-            self.mode.grid_remove()
-        else:
-            self.footer.grid()
-            self.mode.grid()
+        set_grid_visible(self.footer, not self.testing)
         for key, button in self.navigation.items():
             button.configure(style=(
                 "Selected.Nav.TButton" if self.notebook.select() == str(self.pages[key]) else "Nav.TButton"
@@ -633,19 +722,38 @@ class SettingsView:
         self, config: AppConfig, *, state: str, message: str, preview: SpeechPreview | None,
         ready: bool, pending_send: bool,
     ) -> None:
+        signature = (config, state, message, preview, ready, pending_send)
+        if signature == self._test_display:
+            return
+        self._test_display = signature
         busy = state in ("recording", "transcribing", "countdown", "sending")
         self.record_test_button.state(["!disabled"] if ready and not busy else ["disabled"])
         self.stop_test_button.state(["!disabled"] if ready and state == "recording" else ["disabled"])
         can_send = ready and preview is not None and bool(preview.actions) and not config.injection.dry_run
         self.send_test_button.state(["!disabled"] if can_send and not busy else ["disabled"])
         self.cancel_send_button.state(["!disabled"] if pending_send else ["disabled"])
-        signature = (config, state, message, preview)
-        if signature == self._test_display:
-            return
-        self._test_display = signature
+        self.test_cue.set(
+            "Recording - speak naturally; choose Stop when finished." if state == "recording" else
+            "Transcribing - microphone off." if state == "transcribing" else
+            message if pending_send else
+            "Sending the displayed sequence to Notepad." if state == "sending" else
+            "Recognition failed - see the error below." if state == "error" else
+            "Send completed; Notepad document text is not verified." if state == "sent" else
+            "Check what was heard before sending." if preview is not None else
+            f"Ready - hold {config.hotkey.combination} or choose Record test." if ready else
+            "Voice input is not ready. Check Model or Activity."
+        )
+        self.test_cue_label.configure(style=(
+            "Guide.Recording.TLabel" if state == "recording" else
+            "Guide.Wait.TLabel" if pending_send or state in ("transcribing", "sending", "error") else
+            "Guide.Cue.TLabel"
+        ))
+        self.test_send_hint.set(
+            "Sending disabled in preview-only mode." if config.injection.dry_run else
+            "Manual send: 3-second countdown; allowlisted Notepad only."
+        )
         text = (
-            f"{message}\n\n"
-            f"Saved profile: {config.transcription.model} / {config.transcription.device} / "
+            f"Status: {message}\n\nSaved profile: {config.transcription.model} / {config.transcription.device} / "
             f"{config.transcription.compute_type}\n"
             f"Microphone: {config.audio.device if config.audio.device is not None else 'Windows default'}"
             f" / {config.audio.sample_rate} Hz  |  Hotkey: {config.hotkey.combination}\n"
@@ -661,16 +769,20 @@ class SettingsView:
             text += f"Vocabulary hints: {config.transcription.context}\n\n"
         if config.transcription.use_corrections:
             text += "Learned corrections enabled; raw recognition is shown separately.\n\n"
+        summary = "" if state == "result" else f"{message}\n\n"
         if preview is not None:
-            text += (
-                f"Recognized text:\n{preview.text or '(No speech recognized)'}\n\n"
+            raw = preview.raw_text if preview.raw_text is not None else preview.text
+            summary += f"Heard (raw):\n{raw or '(No speech recognized)'}\n\n"
+            if preview.raw_text is not None and preview.raw_text != preview.text:
+                summary += f"Output after corrections:\n{preview.text or '(Nothing to send)'}\n\n"
+            summary += (
+                f"Proposed keyboard input:\n{describe_actions(preview.actions) if preview.actions else '(Nothing to send)'}\n\n"
                 f"Recording: {preview.recording_seconds:.2f} s"
                 f"  |  Transcription: {preview.transcription_seconds * 1000:.0f} ms\n"
-                f"Phrase mapping: {preview.matched_phrase or '(Free-form dictation)'}\n"
-                f"Proposed keystrokes:\n{describe_actions(preview.actions) if preview.actions else '(Nothing to send)'}\n\n"
             )
-            if preview.raw_text is not None and preview.raw_text != preview.text:
-                text += f"Raw recognition before correction:\n{preview.raw_text}\n\n"
+            text += f"Phrase mapping: {preview.matched_phrase or '(Free-form dictation)'}\n\n"
+        else:
+            summary += "Record a phrase to preview recognition and keystrokes.\nNo automatic keyboard input."
         text += "Use Record/Stop or hold the hotkey. Save settings changes before testing.\n\n"
         text += (
             "Notepad sending is disabled in dry-run mode. Disable Preview without typing "
@@ -680,24 +792,35 @@ class SettingsView:
             "The displayed sequence (including shortcuts) is sent only if foreground "
             "Notepad is in the saved allowlist. You can cancel during the countdown."
         )
+        self._test_summary_text, self._test_detail_text = summary, text
+        self._test_message, self._test_state = message, state
+        self._render_test_output()
+
+    def _toggle_test_details(self) -> None:
+        self._test_details_expanded = not self._test_details_expanded
+        self.test_details_button.configure(text="Hide details" if self._test_details_expanded else "Show details")
+        self._render_test_output()
+
+    def _render_test_output(self) -> None:
+        text = self._test_summary_text
+        if self._test_details_expanded:
+            text += "\n\n" + self._test_detail_text
         self.test_output.configure(state="normal")
         self.test_output.delete("1.0", "end")
         self.test_output.insert("1.0", text)
-        if state in ("error", "result", "sent"):
+        if self._test_state in ("error", "sent"):
             self.test_output.tag_add(
-                "error" if state == "error" else "success", "1.0", f"1.0 + {len(message)} chars",
+                "error" if self._test_state == "error" else "success", "1.0", f"1.0 + {len(self._test_message)} chars",
             )
+        for heading in ("Heard (raw):", "Output after corrections:", "Proposed keyboard input:", "Saved profile:"):
+            index = self.test_output.search(heading, "1.0", "end")
+            if index:
+                self.test_output.tag_add("heading", index, f"{index} + {len(heading)} chars")
         self.test_output.configure(state="disabled")
 
     def update_runtime(self, status: str, *, paused: bool, dry_run: bool, forced: bool, testing: bool = False) -> None:
         self.status.set(status)
-        colors = {
-            "Ready": ("#e5f5ed", "#176244"),
-            "Paused": ("#fff2d9", "#825500"),
-            "Error": ("#fdeceb", "#a82a2a"),
-        }
-        background, foreground = colors.get(status, ("#eaf1fc", "#2458a0"))
-        ttk.Style(self.root).configure("Status.TLabel", background=background, foreground=foreground)
+        self.status_label.configure(style=f"{status}.Status.TLabel" if status in ("Ready", "Paused", "Error") else "Status.TLabel")
         self.pause_button.configure(text="Resume" if paused else "Pause")
         self.mode.configure(style="PreviewMode.TLabel" if testing or dry_run else "LiveMode.TLabel", text=(
             "TEST  /  No automatic keyboard input" if testing else

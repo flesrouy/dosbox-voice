@@ -45,11 +45,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify native benchmark runtimes locally without downloading models or starting voice input",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--training-worker", type=Path, help=argparse.SUPPRESS)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.training_worker is not None:
+        from dosbox_voice.rumble_training import run_worker
+        return run_worker(args.training_worker)
     if args.check_benchmark_runtimes:
         from dosbox_voice.benchmark import BenchmarkError
         from dosbox_voice.benchmark_models import verify_runtimes

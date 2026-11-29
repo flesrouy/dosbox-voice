@@ -323,6 +323,14 @@ class WhisperAdapter(_Adapter):
 
 class RumbleAdapter(_Adapter):
     _previous_threads: int | None = None
+    adapter_id: str = ""
+
+    def check_ready(self) -> None:
+        super().check_ready()
+        if self.adapter_id:
+            from dosbox_voice.rumble_training import training_dependencies, verify_adapter
+            training_dependencies()
+            verify_adapter(self.adapter_id, self._resolve(allow_download=False))
 
     def _resolve(self, *, allow_download: bool) -> Path:
         from huggingface_hub import snapshot_download
@@ -350,6 +358,11 @@ class RumbleAdapter(_Adapter):
             str(path), local_files_only=True, trust_remote_code=False,
             dtype=torch.float32, attn_implementation="eager",
         ).to("cpu").eval()
+        if self.adapter_id:
+            from peft import PeftModel
+            from dosbox_voice.rumble_training import verify_adapter
+            adapter_path = verify_adapter(self.adapter_id, path)
+            self._model = PeftModel.from_pretrained(self._model, str(adapter_path), local_files_only=True).eval()
 
     def _transcribe(self, samples: np.ndarray) -> str:
         import torch

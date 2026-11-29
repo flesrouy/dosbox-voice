@@ -102,12 +102,41 @@ window is narrow so labels and controls remain accessible.
 
 ### Tune your setup
 
+While dictating into Notepad or another allowed application, press **F8** after
+a miss to flag the **last completed utterance**. Its audio, raw recognition and
+speech profile are saved locally; a tray notification confirms the save.
+In the desktop app, a confirmation dialog opens when recording/typing has finished.
+It is prefilled with the raw recognized text: correct it to what you actually said
+and choose **Save correction**, or **Review later** to keep the clip unlabeled.
+Voice input is temporarily suspended while the dialog is open. Console mode
+keeps flagging usable without opening any UI.
+Repeated flags of the same utterance do not create copies. Flag before recording
+another utterance; only the latest clip is kept in memory unless saved.
+Flagged clips retain the existing 60-second storage limit.
+Configure **Push to talk → Flag last utterance as a miss** to use a different
+single key, or leave it blank to disable. The flag key is suppressed, must not
+overlap the recording shortcut, and cannot flag during pause or guided calibration.
+
+Later, open **Speech model → Test → Review misses**, select a **FLAGGED**
+clip, listen, enter **What you actually said**, and choose **Save correction**.
+Unreviewed flags have no assumed reference text and are excluded from accuracy
+scores, adaptive prompts and training. Flagging does not train or activate a model,
+record continuously, or read Notepad's document.
+
 Open **Speech model → Test** and use **Record test / Stop**, or hold and release your configured
 push-to-talk hotkey. While this page is open, speech is previewed rather than
-automatically typed. The screen shows the saved microphone/model profile,
-recognized text, recording length, transcription time, matched phrase, and
-proposed keystrokes. Save settings changes before trying another recording;
+automatically typed. Capture and manual sending have separate, spaced action
+groups. Raw recognition, corrected output when different, proposed keystrokes,
+and timing appear first; **Show details** reveals the saved microphone/model
+profile, phrase mapping, and decoding settings. The displayed sequence is not
+a readback of Notepad's document. Save settings changes before trying another recording;
 tests reuse the same local model and microphone runtime, not a separate instance.
+Model, Test and Calibration use the same page header, panel and action spacing.
+The live/preview indicator stays visible across these tabs. Opening a page does
+not reinstall UI styles; status changes update only the status badge.
+Compact calibration keeps actions visible with smaller summary metrics; full
+explanations and recording progress remain in **Show details**. During recording,
+Pause and review actions stay together beneath the recognition preview.
 
 For an explicit typing test, open Notepad, then choose **Send to Notepad** after
 a non-empty preview. Confirm the displayed sequence, including any mapped
@@ -139,6 +168,9 @@ remain visible, and arrow keys switch tabs when the tab bar has focus.
 Neither tab scrolls as a whole: result tables and transcript details scroll
 within their own panels. **Models...** opens the model selection and explicit
 preparation window; **Show details** reveals transcripts only when requested.
+Local model-availability checks run in the background rather than blocking the
+settings window. Comparison and preparation remain unavailable until checking
+finishes; checking does not load a model or download weights.
 
 On **Recordings**, choose **Read prompts automatically** for the wizard. Gameplay voice input stops and releases its
 microphone/model before benchmarking can start. **New recordings** creates a
@@ -362,7 +394,7 @@ allowlisted. Input is sent character by character with native Windows
 
 ### Failure review and game-command calibration
 
-In **Speech model → Test**, **Review failures...** opens a compact local example library.
+In **Speech model → Test**, **Review misses** opens a compact local example library.
 The latest gameplay/Test audio is retained in memory, including failed ASR,
 but nothing is saved automatically during ordinary gameplay. Enter what you
 actually said and choose **Save correction** to keep a PCM16 WAV, original raw
@@ -378,8 +410,9 @@ suggest checking microphone gain, distance or push-to-talk timing; they do
 not prove the cause of an ASR error or modify/denoise your audio. Expected
 text is used only for scoring, never passed to the model as an answer.
 
-**Speech model → Calibration** is a guided practice/correction wizard for the saved model,
-not model-weight training. It offers 12 original, more complex commands each
+**Speech model → Calibration** collects and analyzes speech examples for the saved
+model, then offers explicit local Rumble fine-tuning in the same tab.
+Collection alone does not update model weights. It offers 12 original, more complex commands each
 for Space Quest, Leisure Suit Larry and King's Quest, or all 36 together.
 These are practice commands, not quoted scripts or verified walkthrough steps.
 Choose the model on **Speech model → Model**, save, then open its **Calibration**
@@ -389,37 +422,121 @@ local recording storage. Test and Calibration suspend gameplay keyboard injectio
 leaving either tab cancels pending test work, and leaving Calibration stops its wizard.
 Minimizing or hiding settings also pauses the wizard. Restoring settings re-enables
 safe testing for the selected Test/Calibration tab, but does not restart recording.
-Choose **Start** to resume saved progress or explicitly begin a new session.
+Choose **Resume recordings** to restore saved progress, or **New recordings** for a new baseline.
+These are separate controls; starting over confirms replacement of progress,
+not deletion of recordings. Calibration does not automatically enlarge the
+settings window.
 
-After each countdown, wait for **Recording**: that message appears only after
+If you already have recordings, choose **Analyze recordings** first.
+The guided dashboard audits saved audio and raw transcripts locally,
+without loading a model, retranscribing clips, downloading anything, or changing
+recordings, progress, corrections or weights. It separates known compound
+spacing and repeated-letter spelling artifacts from recognition mismatches,
+shows recent successes and exposure/context counts, checks audio indicators,
+and reports gaps in coverage. Other raw speech profiles, known prompt deviations,
+runtime failures and invalid clips are excluded visibly. Correction on/off flags
+do not separate otherwise identical raw profiles. Duplicate audio cannot inflate
+patterns; conflicting labels block conclusions.
+The dashboard shows one next-step recommendation, compact clip/match/context
+counts and a prominent action. Outlined buttons distinguish other actions from
+the primary next step, and compact cards keep their controls beside the summary.
+**Show details** expands the full evidence; there are no internal analysis or instruction tabs.
+**Back to round** retains access to an existing round's continuation and optional
+training controls without starting either action.
+
+**Check speaking tempo** explicitly prepares nine diagnostic recordings: three
+genuinely new phrases, each read at a natural, faster steady, and varied pace.
+The same phrase repeats intentionally to control vocabulary, not to count as new
+coverage. Condition order is balanced across the three phrases. Follow the pace
+cue above the prompt, speak comfortably and keep pauses brief; the existing
+1.5-second end-of-speech behavior is unchanged. Progress, intended pace and
+confirmed audio/text survive pause/resume. No baseline restart or weight updates
+occur.
+
+Audit again afterward to compare the first verified attempt per phrase/condition,
+non-spelling word errors, omissions, ending losses and possible recording cutoffs.
+Energy-based active spans and internal pauses are estimates, not measured word
+timings or proof of a tempo/pronunciation cause. Old recordings without pace
+labels are not retrospectively assigned conditions. Incomplete comparisons and
+capture warnings do not justify training; three paired phrases remain a small pilot.
+
+Recommendations can be no further calibration, vocabulary/spelling review,
+capture-quality review, a bounded diagnostic round, or an optional Rumble
+fine-tuning experiment. Training-data readiness alone does not justify training.
+Word-pattern suggestions remain hypotheses, not a pronunciation diagnosis.
+The audit reads at most 5,000 saved recordings; capacity/read failures are visible.
+It runs off the UI thread and can be canceled with **Pause** or by leaving Calibration.
+
+**Record 6 prompts** (with the recommended count) appears only when recordings would answer an
+unresolved question. Ending-loss hypotheses use new-word contrasts such as
+`change/changed`, `arrange/arranged` and `polish/polished`, rather than more
+variations of one troublesome command. Read naturally, without emphasizing
+endings; successful clips are saved too. Starting requires confirmation and
+preserves completed scores and recordings. Only an unstarted follow-up queue
+may be replaced; attempted rounds and pending corrections must be resumed first.
+Diagnostic rounds checkpoint/resume normally, but stop after their proposed
+prompts regardless of score. Audit again before collecting more or deciding
+about tuning. Changed recordings or settings invalidate an old recommendation.
+**Prepare fine-tuning** opens the matching guided evaluation/training
+flow; it never starts weight updates automatically.
+
+After each countdown, wait for **RECORDING** above the prompt: that cue appears only after
 the microphone starts. Read the prompt and pause for 1.5 seconds. Recording,
 stopping, transcription and advancement are automatic; misses pause to
 confirm/edit what you actually said or rerecord. Retakes count as extra
 attempts, and editing a correction does not rewrite the validation score.
 The hotkey is disabled during automatic capture and no game keys are sent.
 Each new round captures fresh audio rather than rescoring memorized clips.
-The first round is the full chosen baseline. Later rounds have at most 12 new
-prompts: up to eight variations around confirmed recognition misses, plus up to
-four coverage checks in new contexts. Local templates retain troublesome words
-from the most recent round, rather than continuing to prioritize resolved misses.
-All three games therefore need at most 84 planned prompts across five rounds,
-not 180 repeated prompts (retakes add attempts). Local variations keep those words
-and change surrounding instructions; no online prompt generation is used and no
-expected answer is passed to the recognizer. The displayed focus explains why a
+The first round is the full chosen baseline. Between rounds, the microphone
+stays off while local analysis shows confirmed substitutions, omissions,
+insertions, exposure counts, and recent misses. Curated pronunciation families
+suggest contrasts, endings, clusters, and word boundaries; these are hypotheses,
+not a diagnosis of the sound you produced. Clip-quality warnings remain visible.
+The round summary opens automatically between rounds, showing the new-word
+count and upcoming targets. **Show details** explains exactly which words differed
+and why prompts were selected. Choose **Next prompts** after reviewing it.
+**More recordings** prepares an explicit
+extension after a completed collection. Countdown and microphone state remain
+beside the reading prompt. Raw recognition is shown briefly; **Recording details**
+expands the scoring, pattern and capture diagnostics. Correction controls appear
+only when a recording needs review.
+
+Later rounds have at most 12 prompts: normally 10-12 genuinely new content-word
+probes and at most two troublesome-command retests. One missed command produces
+11 new-word prompts and one retest, not repeated variations of that command.
+New prompts use varied sentence structures and mix targeted families with broader
+vocabulary. For example, a missed `switch` can introduce `shield`, `chain`,
+or `chisel`, rather than only repeating `switch` in another sentence. A word
+must be absent from earlier prompt vocabulary to count as new. Exhausted local
+families are broadened or clearly reported, never relabeled as new words. A
+limited inventory produces a shorter round; exhaustion stops collection rather
+than padding it with recycled-only practice.
+All three games need at most 84 planned prompts in the initial five rounds
+(retakes add attempts). No online analysis is used and no expected answer
+is passed to the recognizer. The displayed focus explains why a
 prompt was chosen. If you confirm that you said something different from the
 prompt, that attempt remains a validation miss but is not treated as a model
-weakness. Identical prompt text is not reused within a session.
+weakness. Identical prompt text is not reused within a session except for the
+explicit matched-phrase tempo comparison.
 
 Progress saves after each result, correction and retake, not just at round end.
-With the same saved speech profile, game set and goal selected, **Start** offers
-to resume the exact prompt queue and scores, or start a new baseline. Changing
-models, vocabulary hints or correction settings creates a separate session.
+With the same saved speech profile, game set and goal selected, **Resume recordings** restores
+the prompt queue and scores; **New recordings** explicitly replaces progress. Changing
+models, trained Rumble versions, vocabulary hints or correction settings creates a separate session.
 An interrupted microphone capture restarts that prompt with fresh audio; a
 pending correction resumes in review with its saved clip. Unconfirmed clips are
 available through **Listen** before you confirm what you actually said. They are
 kept separately and cannot become learned corrections until you confirm them.
-Existing older completed reports/recordings remain available, but unfinished
-rounds from versions that did not checkpoint cannot be reconstructed.
+Older resumes retain completed scores and pending corrections, but replace
+only unattempted prompts in legacy follow-up queues with the new word-pattern
+logic. The baseline and already-attempted prompts are preserved. Verified
+same-profile recordings whose references match previously shown prompts are
+imported for analysis and training; their actual reference/transcript pairs
+are used without inventing round tags. Review the refreshed analysis before
+continuing. Queues from the earlier six-new-word strategy also refresh only
+unattempted prompts. Current queues resume unchanged. Reports/recordings remain
+available, but unfinished rounds from versions that did not checkpoint
+cannot be reconstructed.
 
 The default goal is **strictly greater than 99% exact normalized commands**
 on a fresh round. Calibration treats known compound spellings such as
@@ -427,7 +544,10 @@ on a fresh round. Calibration treats known compound spellings such as
 `story teller`/`storyteller` and `foot prints`/`footprints` as equivalent.
 It does not ignore all spaces or use fuzzy matching: missing words, changed
 endings and substitutions still fail. Benchmark word-error-rate scoring remains
-strict and unchanged. An older pending spacing-only miss is rechecked on resume;
+strict and unchanged. A repeated-letter mismatch such as `Laffer`/`Lafer` is
+explained as a possible spelling ambiguity, not proof of a pronunciation problem;
+the raw transcript is not silently corrected and the miss still counts.
+An older pending spacing-only miss is rechecked on resume;
 older completed round scores are retained rather than rewritten.
 Raw ASR and assisted command scores remain separate. With
 36 prompts this requires all 36 to match; a shorter round likewise requires
@@ -436,8 +556,84 @@ weaknesses, not an independent estimate of 99% accuracy in arbitrary gameplay.
 They measure recognition, not whether Notepad/DOSBox received every typed key.
 The wizard stops at its chosen target,
 on cancellation, or after five unsuccessful rounds rather than recording
-forever. Repeating recordings does not acoustically retrain Whisper, Rumble
-or Moonshine.
+forever. **More recordings** adds exactly one explicit round, including after
+meeting the practice target. Collections are bounded to 100 rounds and a
+2 MB checkpoint; capacity errors require a new collection. Repeating recordings
+alone does not acoustically retrain a model.
+
+#### Optional local Rumble weight training
+
+The **How learning works** tab explains the four stages: collect examples,
+record evaluation audio, fine-tune/evaluate, and optionally activate.
+**Resume recordings** resumes collection, not a training job.
+**Prepare fine-tuning** is available between completed Rumble rounds and
+opens the remaining stages inside Calibration, not a second window.
+This offers real rank-4 LoRA adaptation of audio/decoder attention weights, separate
+from hints and exact command corrections. Whisper and Moonshine still support
+analysis/practice, but not weight training through this feature.
+
+Training requires at least 20 verified training and eight development clips,
+with duplicate audio and related command contexts grouped together. Clips must
+be at most 12 seconds. Changed labels, runtime failures, and confirmed prompt
+deviations are excluded. Continue collecting if the split is too small. At most
+100 training clips are selected for a bounded personal run.
+
+The guided training card shows the current step, train/development/evaluation
+counts and the one available primary action. **Show details** reveals readiness,
+verified labels and each dataset's role. The evaluation recording pane opens
+automatically during capture and returns to the summary when eight clips are saved;
+there are no plan/evaluation subtabs.
+When the collection includes tempo examples, eligible pace clips are prioritized
+within the 100-clip training cap, while related variants remain in one split.
+The fresh independent test uses four natural broad prompts, two faster prompts
+and two varied-pace prompts. A passing candidate must not regress in word-error
+rate or exact recognition in any pace condition, in addition to the existing
+overall/broad gates. Opening preparation still does not train or activate a model.
+Opening this introduction does not reserve prompts, record audio, or start training.
+Choose **Record 8 evaluation clips** to collect fresh reserved test recordings,
+four for broader coverage. These never enter training or adaptive analysis:
+they measure whether the candidate improves. **Pause evaluation** and
+**Resume evaluation** affect only this capture stage.
+
+Once all eight clips are accepted, **Fine-tune & evaluate** becomes available.
+Its confirmation explicitly authorizes actual weight updates using the earlier
+training clips; the eight new clips remain evaluation-only. Nothing is uploaded
+or downloaded. The app stops gameplay and releases its inference worker before
+starting an owned training subprocess. Training uses at most two epochs,
+small batches, and development loss to select a checkpoint. It prefers CUDA
+with at least 4 GB free GPU memory, otherwise visibly falls back to CPU; it
+also requires 3 GB available system memory and 1 GB output space. CPU training
+can be slow. GPU/runtime errors are reported, not silently retried on CPU.
+Closing, hiding settings, or leaving Calibration cancels the owned work.
+
+Candidate/base/current recognition is compared on identical reserved audio
+without hints or learned corrections. Activation requires lower raw WER,
+no exact-command regression, and no broader-coverage regression. Failed
+candidates do not replace the current model. A passed candidate exposes
+**Use improved model**, which still requires activation confirmation and validated settings.
+Small personal datasets can overfit; neither successful training nor a focused
+test establishes general gameplay accuracy. A new training attempt collects
+a fresh final set instead of tuning against old final results.
+
+Runs and their dataset/result manifests live under
+`%LOCALAPPDATA%\dosbox-voice\training-runs`; validated adapters live under
+`%LOCALAPPDATA%\dosbox-voice\rumble-adapters`. Original cached weights are never
+overwritten. **Trained Rumble version** on Model selects a validated local
+identifier; leave it blank and save to restore original Rumble, or select a
+prior validated identifier. Missing/corrupt/incompatible adapters fail visibly.
+Calibration and exact corrections are isolated by adapter identity.
+Run verification also checks its original dataset recordings; changing or
+deleting those recordings invalidates verification of that trained version.
+
+Source installations explicitly prepare training dependencies with
+`python -m pip install -e ".[training]"`. The default portable Rumble bundle
+includes the CPU training/adapter runtime, not weights. CUDA training requires
+an explicitly installed compatible CUDA Torch runtime; a CPU-only bundle uses
+CPU fallback. The native Rumble optimizer/update/reload test and bounded worker
+integration can be run with `DOSBOX_VOICE_REAL_TRAINING_TEST=1` and
+`DOSBOX_VOICE_REAL_WORKER_TEST=1`, respectively, after local model preparation.
+The worker integration uses original, locally synthesized Windows test speech,
+not user recordings.
 
 For Rumble, **Vocabulary hints** accepts up to 1000 characters of optional
 game-specific names/words. Hints can bias results incorrectly; avoid copying
@@ -604,7 +800,7 @@ Stop the running portable app before rebuilding. Keep using the same
 to work around locked files.
 
 ```powershell
-python -m pip install -e ".[benchmark,build]"
+python -m pip install -e ".[benchmark,training,build]"
 python -m PyInstaller --noconfirm --clean dosbox-voice.spec
 ```
 
@@ -615,7 +811,7 @@ environment:
 
 ```powershell
 python -m venv --system-site-packages .venv-benchmark
-.\.venv-benchmark\Scripts\python.exe -m pip install -e ".[benchmark,build]"
+.\.venv-benchmark\Scripts\python.exe -m pip install -e ".[benchmark,training,build]"
 .\.venv-benchmark\Scripts\python.exe -m PyInstaller --noconfirm --clean dosbox-voice.spec
 ```
 

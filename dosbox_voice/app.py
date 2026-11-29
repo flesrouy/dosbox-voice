@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from queue import Empty, Queue
-from threading import Event
+from threading import Event, Lock
 from time import perf_counter
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from dosbox_voice.audio import AudioClip, AudioError, AudioRecorder
 from dosbox_voice.configuration import AppConfig
@@ -19,6 +19,9 @@ from dosbox_voice.mapping import (
     describe_actions,
 )
 from dosbox_voice.transcription import TranscriptionError, create_transcriber
+
+if TYPE_CHECKING:
+    from dosbox_voice.failure_recordings import FailureRecording
 
 
 class PreviewError(RuntimeError):
@@ -71,6 +74,8 @@ class VoiceApp:
         on_preview: Callable[[PreviewEvent], None] = lambda event: None,
         on_recording: Callable[[AudioClip, str, str], None] = lambda clip, text, error: None,
         automatic_recording: Event | None = None,
+        on_flagged: Callable[[FailureRecording], None] = lambda recording: None,
+        review_pause: Event | None = None,
         clock: Callable[[], float] = perf_counter,
     ) -> None:
         self._config = config
@@ -82,6 +87,11 @@ class VoiceApp:
         self._preview_commands = preview_commands or Queue()
         self._on_preview = on_preview
         self._on_recording = on_recording
+        self._on_flagged = on_flagged
+        self._last_recording: FailureRecording | None = None
+        self._review_pause = review_pause or Event()
+        self._capture_lock = Lock()
+        self._processing = False
         self._automatic_recording = automatic_recording or Event()
         self._clock = clock
         self._recording_preview = False
@@ -97,6 +107,7 @@ class VoiceApp:
         self._hotkey = hotkey or GlobalPushToTalk(
             config.hotkey.combination,
             suppress=config.hotkey.suppress,
+            flag_miss=config.hotkey.flag_miss,
         )
 
     def run(self) -> None:
@@ -115,6 +126,8 @@ class VoiceApp:
                 "release to transcribe. Press Ctrl+C to exit."
             )
             self._on_ready()
+            if self._config.hotkey.flag_miss:
+                self._output(f"Press {self._config.hotkey.flag_miss!r} after a miss to save the last utterance for review.")
             paused = False
             automated = False
             while not self._stop_event.is_set():
@@ -145,6 +158,10 @@ class VoiceApp:
                     continue
                 if event.kind is HotkeyEventKind.ERROR:
                     self._output(f"ERROR: Global hotkey monitor failed: {event.message}")
+                elif self._review_pause.is_set():
+                    continue
+                elif event.kind is HotkeyEventKind.FLAG_MISS:
+                    self._flag_last_recording()
                 elif paused or automated or self._input_blocked():
                     continue
                 elif event.kind is HotkeyEventKind.PRESSED:
@@ -184,29 +201,67 @@ class VoiceApp:
             return
         if not self._config.injection.dry_run:
             self._injector = self._injector_factory()
-        if self._pause_event.is_set():
+        if self._input_blocked():
             self._hotkey.set_enabled(False)
         self._hotkey.install()
 
     def _start_recording(self) -> None:
-        if self._recorder.recording:
-            return
+        with self._capture_lock:
+            if self._recorder.recording or self._input_blocked():
+                return
+            try:
+                self._recording_preview = self._preview_mode.is_set()
+                if self._recording_preview:
+                    self._latest_preview = None
+                self._recorder.start()
+                self._output("Recording...")
+                if self._recording_preview:
+                    self._on_preview(PreviewEvent("recording", "Recording. Speak, then stop or release the hotkey."))
+            except AudioError as exc:
+                self._output(f"ERROR: {exc}")
+                if self._recording_preview:
+                    self._on_preview(PreviewEvent("error", str(exc)))
+
+    def pause_for_review(self) -> bool:
+        if not self._capture_lock.acquire(blocking=False):
+            return False
         try:
-            self._recording_preview = self._preview_mode.is_set()
-            if self._recording_preview:
-                self._latest_preview = None
-            self._recorder.start()
-            self._output("Recording...")
-            if self._recording_preview:
-                self._on_preview(PreviewEvent("recording", "Recording. Speak, then stop or release the hotkey."))
-        except AudioError as exc:
-            self._output(f"ERROR: {exc}")
-            if self._recording_preview:
-                self._on_preview(PreviewEvent("error", str(exc)))
+            if self._recorder.recording or self._processing:
+                return False
+            self._review_pause.set()
+            self._hotkey.set_enabled(False)
+            return True
+        finally:
+            self._capture_lock.release()
+
+    def resume_after_review(self) -> None:
+        with self._capture_lock:
+            self._review_pause.clear()
+            self._hotkey.set_enabled(self._hotkey_allowed())
+
+    def _flag_last_recording(self) -> None:
+        from dosbox_voice.failure_recordings import FailureRecordingError, FailureRecordingStore
+
+        try:
+            if self._input_blocked() or self._automatic_recording.is_set():
+                raise PreviewError("Pause/calibration is active; finish it before flagging a dictation miss.")
+            self._guard.require_allowed()
+            recording = self._last_recording
+            if recording is None:
+                raise PreviewError("No completed utterance to flag. Dictate first.")
+            store = FailureRecordingStore()
+            key = recording.key or store.save(recording, "", needs_review=True)
+            self._last_recording = store.load(key)
+            self._on_flagged(self._last_recording)
+            self._output("MISS FLAGGED: Audio saved locally. Enter what you said in Speech model > Test > Review failures.")
+        except (PreviewError, ForegroundError, FailureRecordingError) as exc:
+            self._output(f"ERROR: Could not flag the last utterance: {exc}")
 
     def _finish_recording(self) -> None:
-        if not self._recorder.recording:
-            return
+        with self._capture_lock:
+            if not self._recorder.recording:
+                return
+            self._processing = True
         self._hotkey.set_enabled(False)
         review_clip, raw_transcript, review_error = None, "", ""
         try:
@@ -232,6 +287,7 @@ class VoiceApp:
             raw_transcript = getattr(self._transcriber, "raw_transcript", transcript)
             transcription_seconds = self._clock() - started
             if self._input_blocked():
+                review_clip = None
                 self._output("Recording discarded: runtime paused or stopping; nothing sent.")
                 if self._recording_preview or self._preview_mode.is_set():
                     self._latest_preview = None
@@ -286,7 +342,12 @@ class VoiceApp:
                 self._latest_preview = None
                 self._on_preview(PreviewEvent("error", str(exc)))
         finally:
+            with self._capture_lock:
+                self._processing = False
             if review_clip is not None:
+                from dosbox_voice.failure_recordings import FailureRecording
+
+                self._last_recording = FailureRecording(review_clip, raw_transcript, self._config.transcription, review_error)
                 self._on_recording(review_clip, raw_transcript, review_error)
             self._hotkey.set_enabled(self._hotkey_allowed())
 
@@ -331,7 +392,7 @@ class VoiceApp:
             self._hotkey.set_enabled(self._hotkey_allowed())
 
     def _input_blocked(self) -> bool:
-        return self._stop_event.is_set() or self._pause_event.is_set()
+        return self._stop_event.is_set() or self._pause_event.is_set() or self._review_pause.is_set()
 
     def _hotkey_allowed(self) -> bool:
         return not self._input_blocked() and not self._automatic_recording.is_set()
