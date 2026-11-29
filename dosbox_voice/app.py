@@ -6,7 +6,7 @@ from threading import Event
 from time import perf_counter
 from typing import Any, Callable, Literal
 
-from dosbox_voice.audio import AudioError, AudioRecorder
+from dosbox_voice.audio import AudioClip, AudioError, AudioRecorder
 from dosbox_voice.configuration import AppConfig
 from dosbox_voice.foreground import ForegroundError, TargetGuard
 from dosbox_voice.hotkey import GlobalPushToTalk, HotkeyError, HotkeyEventKind
@@ -18,7 +18,7 @@ from dosbox_voice.mapping import (
     append_enter_if_missing,
     describe_actions,
 )
-from dosbox_voice.transcription import TranscriptionError, WhisperTranscriber
+from dosbox_voice.transcription import TranscriptionError, create_transcriber
 
 
 class PreviewError(RuntimeError):
@@ -32,6 +32,7 @@ class SpeechPreview:
     actions: tuple[InputAction, ...]
     recording_seconds: float
     transcription_seconds: float
+    raw_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -39,13 +40,16 @@ class PreviewEvent:
     state: Literal["idle", "recording", "transcribing", "result", "error", "sent"]
     message: str
     preview: SpeechPreview | None = None
+    tag: str | None = None
 
 
 @dataclass(frozen=True)
 class PreviewCommand:
-    kind: Literal["start", "stop", "cancel", "send"]
+    kind: Literal["start", "stop", "cancel", "send", "replay", "refresh"]
     preview: SpeechPreview | None = None
     cancelled: Event | None = None
+    clip: AudioClip | None = None
+    tag: str | None = None
 
 
 class VoiceApp:
@@ -65,6 +69,8 @@ class VoiceApp:
         preview_mode: Event | None = None,
         preview_commands: Queue[PreviewCommand] | None = None,
         on_preview: Callable[[PreviewEvent], None] = lambda event: None,
+        on_recording: Callable[[AudioClip, str, str], None] = lambda clip, text, error: None,
+        automatic_recording: Event | None = None,
         clock: Callable[[], float] = perf_counter,
     ) -> None:
         self._config = config
@@ -75,11 +81,15 @@ class VoiceApp:
         self._preview_mode = preview_mode or Event()
         self._preview_commands = preview_commands or Queue()
         self._on_preview = on_preview
+        self._on_recording = on_recording
+        self._automatic_recording = automatic_recording or Event()
         self._clock = clock
         self._recording_preview = False
         self._latest_preview: SpeechPreview | None = None
         self._recorder = recorder or AudioRecorder(config.audio)
-        self._transcriber = transcriber or WhisperTranscriber(config.transcription)
+        self._transcriber = transcriber or create_transcriber(
+            config.transcription, sample_rate=config.audio.sample_rate,
+        )
         self._mapper = CommandMapper(config.phrases)
         self._guard = guard or TargetGuard(config.target.allowed_executables)
         self._injector_factory = injector_factory
@@ -106,11 +116,16 @@ class VoiceApp:
             )
             self._on_ready()
             paused = False
+            automated = False
             while not self._stop_event.is_set():
+                requested_automatic = self._automatic_recording.is_set()
+                if automated != requested_automatic:
+                    automated = requested_automatic
+                    self._hotkey.set_enabled(self._hotkey_allowed())
                 requested_pause = self._pause_event.is_set()
                 if requested_pause != paused:
                     paused = requested_pause
-                    self._hotkey.set_enabled(not paused)
+                    self._hotkey.set_enabled(self._hotkey_allowed())
                     if paused and self._recorder.recording:
                         try:
                             self._recorder.cancel()
@@ -130,7 +145,7 @@ class VoiceApp:
                     continue
                 if event.kind is HotkeyEventKind.ERROR:
                     self._output(f"ERROR: Global hotkey monitor failed: {event.message}")
-                elif paused or self._input_blocked():
+                elif paused or automated or self._input_blocked():
                     continue
                 elif event.kind is HotkeyEventKind.PRESSED:
                     self._start_recording()
@@ -161,6 +176,8 @@ class VoiceApp:
             "(offline cache only)..."
         )
         self._transcriber.load()
+        for warning in getattr(self._transcriber, "warnings", ()):
+            self._output(warning)
         self._output("Warming speech recognizer...")
         self._transcriber.warm()
         if self._stop_event.is_set():
@@ -191,10 +208,18 @@ class VoiceApp:
         if not self._recorder.recording:
             return
         self._hotkey.set_enabled(False)
+        review_clip, raw_transcript, review_error = None, "", ""
         try:
             clip = self._recorder.stop()
+            import numpy as np
+
+            review_clip = AudioClip(
+                np.array(clip.samples, dtype=np.float32, copy=True),
+                self._config.audio.sample_rate, clip.duration_seconds,
+            )
             if clip.duration_seconds < self._config.audio.minimum_seconds:
                 message = f"Recording was too short ({clip.duration_seconds:.2f}s); nothing sent."
+                review_error = message
                 self._output(f"ERROR: {message}")
                 if self._recording_preview or self._preview_mode.is_set():
                     self._on_preview(PreviewEvent("error", message))
@@ -204,6 +229,7 @@ class VoiceApp:
                 self._on_preview(PreviewEvent("transcribing", "Transcribing locally. Nothing will be typed automatically."))
             started = self._clock()
             transcript = self._transcriber.transcribe(clip.samples)
+            raw_transcript = getattr(self._transcriber, "raw_transcript", transcript)
             transcription_seconds = self._clock() - started
             if self._input_blocked():
                 self._output("Recording discarded: runtime paused or stopping; nothing sent.")
@@ -228,6 +254,7 @@ class VoiceApp:
                 preview = SpeechPreview(
                     transcript, result.matched_phrase, actions,
                     clip.duration_seconds, transcription_seconds,
+                    raw_transcript,
                 )
                 self._latest_preview = preview
                 self._on_preview(PreviewEvent(
@@ -252,18 +279,67 @@ class VoiceApp:
             self._injector.inject(actions, self._config.injection.character_delay_ms)
             self._output(f"Injected: {describe_actions(actions)}")
         except (AudioError, TranscriptionError, ForegroundError, InjectionError) as exc:
+            if isinstance(exc, (AudioError, TranscriptionError)):
+                review_error = str(exc)
             self._output(f"ERROR: {exc}")
             if self._recording_preview or self._preview_mode.is_set():
                 self._latest_preview = None
                 self._on_preview(PreviewEvent("error", str(exc)))
         finally:
-            self._hotkey.set_enabled(not self._input_blocked())
+            if review_clip is not None:
+                self._on_recording(review_clip, raw_transcript, review_error)
+            self._hotkey.set_enabled(self._hotkey_allowed())
+
+    def recording_snapshot(self) -> AudioClip:
+        samples = self._recorder.snapshot()
+        rate = self._config.audio.sample_rate
+        return AudioClip(samples, rate, len(samples) / rate)
+
+    def _replay_recording(self, command: PreviewCommand) -> None:
+        if command.clip is None or self._recorder.recording:
+            raise PreviewError("Choose a recording and finish microphone capture before replay.")
+        if command.cancelled is not None and command.cancelled.is_set():
+            return
+        self._hotkey.set_enabled(False)
+        try:
+            self._latest_preview = None
+            self._on_preview(PreviewEvent("transcribing", "Replaying locally; no keys sent.", tag=command.tag))
+            started = self._clock()
+            text = self._transcriber.transcribe(command.clip.samples, sample_rate=command.clip.sample_rate)
+            elapsed = self._clock() - started
+            if self._input_blocked() or not self._preview_mode.is_set() or (
+                command.cancelled is not None and command.cancelled.is_set()
+            ):
+                return
+            result = self._mapper.resolve(text)
+            actions = result.actions if text else ()
+            if text and self._config.injection.press_enter:
+                actions = append_enter_if_missing(actions)
+            preview = SpeechPreview(
+                text, result.matched_phrase, actions, command.clip.duration_seconds, elapsed,
+                getattr(self._transcriber, "raw_transcript", text),
+            )
+            self._latest_preview = preview
+            self._on_preview(PreviewEvent("result", "Replay ready. No keys sent.", preview, command.tag))
+        except TranscriptionError as exc:
+            self._output(f"ERROR: {exc}")
+            if self._preview_mode.is_set() and not self._input_blocked() and (
+                command.cancelled is None or not command.cancelled.is_set()
+            ):
+                self._on_preview(PreviewEvent("error", str(exc), tag=command.tag))
+        finally:
+            self._hotkey.set_enabled(self._hotkey_allowed())
 
     def _input_blocked(self) -> bool:
         return self._stop_event.is_set() or self._pause_event.is_set()
 
+    def _hotkey_allowed(self) -> bool:
+        return not self._input_blocked() and not self._automatic_recording.is_set()
+
     def _handle_preview_command(self, command: PreviewCommand) -> None:
         try:
+            if command.kind == "replay" and command.cancelled is not None and command.cancelled.is_set():
+                return
             if command.kind == "cancel":
                 self._hotkey.set_enabled(False)
                 try:
@@ -273,7 +349,7 @@ class VoiceApp:
                     self._recording_preview = False
                     self._on_preview(PreviewEvent("idle", "Test cleared. No keys sent."))
                 finally:
-                    self._hotkey.set_enabled(not self._input_blocked())
+                    self._hotkey.set_enabled(self._hotkey_allowed())
                 return
             if not self._preview_mode.is_set():
                 raise PreviewError("Open the Test page before running a test.")
@@ -283,11 +359,20 @@ class VoiceApp:
                 self._start_recording()
             elif command.kind == "stop":
                 self._finish_recording()
+            elif command.kind == "replay":
+                self._replay_recording(command)
+            elif command.kind == "refresh":
+                refresh = getattr(self._transcriber, "reload_corrections", None)
+                if refresh is not None:
+                    refresh()
+                    for warning in getattr(self._transcriber, "warnings", ()):
+                        self._output(warning)
+                self._on_preview(PreviewEvent("idle", "Calibration corrections refreshed. No keys sent."))
             else:
                 self._send_preview_to_notepad(command.preview, command.cancelled)
-        except (PreviewError, AudioError, ForegroundError, InjectionError) as exc:
+        except (PreviewError, AudioError, ForegroundError, InjectionError, TranscriptionError) as exc:
             self._output(f"ERROR: {exc}")
-            self._on_preview(PreviewEvent("error", str(exc)))
+            self._on_preview(PreviewEvent("error", str(exc), tag=command.tag))
 
     def _send_preview_to_notepad(self, preview: SpeechPreview | None, cancelled: Event | None = None) -> None:
         if cancelled is not None and cancelled.is_set():
@@ -311,7 +396,7 @@ class VoiceApp:
             self._output(f"TEST - injected into Notepad: {describe_actions(preview.actions)}")
             self._on_preview(PreviewEvent("sent", "Sent to foreground Notepad.", preview))
         finally:
-            self._hotkey.set_enabled(not self._input_blocked())
+            self._hotkey.set_enabled(self._hotkey_allowed())
 
     def _report_dry_run(self, actions: tuple[InputAction, ...]) -> None:
         self._output(f"DRY RUN - would inject: {describe_actions(actions)}")

@@ -40,12 +40,27 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Download/repair and verify the configured model, then exit",
     )
+    parser.add_argument(
+        "--check-benchmark-runtimes", action="store_true",
+        help="Verify native benchmark runtimes locally without downloading models or starting voice input",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.check_benchmark_runtimes:
+        from dosbox_voice.benchmark import BenchmarkError
+        from dosbox_voice.benchmark_models import verify_runtimes
+
+        try:
+            verify_runtimes(["tiny.en-beam1", "rumble", "moonshine-small"])
+        except BenchmarkError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print("Whisper, Rumble and Moonshine native runtimes verified locally. No model weights downloaded.")
+        return 0
     try:
         loaded = load_config(args.config)
         config = loaded.config

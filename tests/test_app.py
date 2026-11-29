@@ -64,6 +64,47 @@ def test_model_load_and_warm_finish_before_hotkey_install() -> None:
     )
 
 
+@pytest.mark.parametrize(("model", "precision"), [("rumble", "float32"), ("moonshine-small", "int8")])
+def test_gameplay_uses_selected_alternative_before_installing_hotkey(tmp_path, monkeypatch, model, precision):
+    from dosbox_voice import benchmark_models
+    from dosbox_voice.configuration import AudioConfig, TranscriptionConfig
+
+    calls = []
+
+    class Adapter:
+        model_path = tmp_path
+
+        def check_ready(self):
+            calls.append("check")
+
+        def load(self):
+            calls.append("load")
+
+        def transcribe(self, audio):
+            assert len(audio) == 4000
+            calls.append("warm")
+            return ""
+
+        def close(self):
+            calls.append("close")
+
+    def factory(key):
+        assert key == model
+        return Adapter()
+
+    monkeypatch.setattr(benchmark_models, "create_adapter", factory)
+    app = VoiceApp(
+        AppConfig(
+            transcription=TranscriptionConfig(model=model, compute_type=precision),
+            audio=AudioConfig(sample_rate=48000), injection=InjectionConfig(dry_run=True),
+        ),
+        output=lambda text: None, recorder=FakeRecorder(), hotkey=FakeHotkey(calls),
+    )
+    app.run()
+    assert calls[:4] == ["check", "load", "warm", "install"]
+    assert calls[-1] == "close"
+
+
 def test_model_load_failure_never_installs_hook_or_creates_injector() -> None:
     calls: list[str] = []
     injector_created = False
@@ -179,6 +220,66 @@ def test_pause_or_stop_during_transcription_never_injects(control) -> None:
     assert enabled[-1] is False
 
 
+def test_failed_transcription_preserves_unmodified_audio_for_explicit_review():
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+
+    samples = np.full(16000, 0.25, dtype=np.float32)
+    captured = []
+
+    class Recorder:
+        recording = True
+
+        def stop(self):
+            self.recording = False
+            return AudioClip(samples, 16000, 1)
+
+    class Decoder:
+        def transcribe(self, audio):
+            audio[:] = 0
+            raise TranscriptionError("ASR failed")
+
+    app = VoiceApp(
+        AppConfig(), recorder=Recorder(), transcriber=Decoder(),
+        hotkey=SimpleNamespace(set_enabled=lambda enabled: None),
+        on_recording=lambda *args: captured.append(args), output=lambda message: None,
+    )
+    app._finish_recording()
+    clip, text, error = captured[0]
+    assert np.all(clip.samples == 0.25)
+    assert text == "" and error == "ASR failed"
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_saved_replay_never_injects_and_honors_cancellation(cancelled):
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+
+    mode, token = Event(), Event()
+    mode.set()
+    if cancelled:
+        token.set()
+    calls, events = [], []
+    decoder = SimpleNamespace(transcribe=lambda audio, **kwargs: calls.append(kwargs) or "look north")
+    app = VoiceApp(
+        AppConfig(), transcriber=decoder, recorder=FakeRecorder(),
+        hotkey=SimpleNamespace(set_enabled=lambda value: None),
+        preview_mode=mode, on_preview=events.append,
+        guard=SimpleNamespace(require_allowed=lambda: pytest.fail("Replay must not inspect a typing target")),
+    )
+    app._injector = SimpleNamespace(inject=lambda *args: pytest.fail("Replay must never type"))
+    app._handle_preview_command(PreviewCommand(
+        "replay", cancelled=token, clip=AudioClip(np.zeros(16000, dtype=np.float32), 16000, 1),
+        tag="example",
+    ))
+    if cancelled:
+        assert calls == [] and events == []
+    else:
+        assert calls == [{"sample_rate": 16000}]
+        assert events[-1].tag == "example"
+        assert events[-1].preview.text == "look north"
+
+
 @pytest.fixture
 def preview_app():
     from pathlib import Path
@@ -263,7 +364,7 @@ def test_explicit_preview_send_uses_existing_injector_and_saved_delay(preview_ap
     app, events, sent, _, _ = preview_app()
     preview = record_preview(app, events)
     app._handle_preview_command(PreviewCommand("send", preview))
-    assert sent == [(preview.actions, 12)]
+    assert sent == [(preview.actions, 25)]
     assert events[-1].state == "sent"
 
 

@@ -27,6 +27,31 @@ class TranscriptionConfig:
     language: str | None = "en"
     beam_size: int = 1
     vad_filter: bool = False
+    context: str = ""
+    use_corrections: bool = False
+
+
+ALTERNATIVE_MODELS = {"rumble": "float32", "moonshine-small": "int8"}
+
+
+def validate_transcription_profile(config: TranscriptionConfig) -> None:
+    if not isinstance(config.use_corrections, bool):
+        raise ConfigError("transcription.use_corrections must be a boolean")
+    if not isinstance(config.context, str) or len(config.context) > 1000:
+        raise ConfigError("transcription.context must be a string of at most 1000 characters")
+    if config.context.strip() and config.model != "rumble":
+        raise ConfigError("Vocabulary context is supported only by rumble; clear it for other models.")
+    if config.model not in ALTERNATIVE_MODELS:
+        return
+    required = ALTERNATIVE_MODELS[config.model]
+    if (
+        config.device != "cpu" or config.compute_type != required or config.language != "en"
+        or config.beam_size != 1 or config.vad_filter
+    ):
+        raise ConfigError(
+            f"{config.model} requires device='cpu', compute_type={required!r}, language='en', "
+            "beam_size=1 and vad_filter=false. Beam and VAD options are Whisper-only."
+        )
 
 
 @dataclass(frozen=True)
@@ -51,7 +76,7 @@ class TargetConfig:
 @dataclass(frozen=True)
 class InjectionConfig:
     press_enter: bool = True
-    character_delay_ms: int = 12
+    character_delay_ms: int = 25
     dry_run: bool = False
 
 
@@ -105,7 +130,7 @@ allowed_executables = [
 
 [injection]
 press_enter = true
-character_delay_ms = 12
+character_delay_ms = 25
 dry_run = false
 
 [phrases]
@@ -184,6 +209,10 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
         raise ConfigError("transcription.language must be a string or empty")
     beam_size = _integer(transcription, "beam_size", 1, minimum=1)
     vad_filter = _boolean(transcription, "vad_filter", False)
+    context = transcription.get("context", "")
+    use_corrections = _boolean(transcription, "use_corrections", False)
+    profile = TranscriptionConfig(model, stt_device, compute_type, language_value, beam_size, vad_filter, context, use_corrections)
+    validate_transcription_profile(profile)
 
     combination = _string(hotkey, "combination", "f1")
     suppress = _boolean(hotkey, "suppress", True)
@@ -206,7 +235,7 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
     allowed = tuple(dict.fromkeys(item.strip().casefold() for item in allowed_raw))
 
     press_enter = _boolean(injection, "press_enter", True)
-    delay = _integer(injection, "character_delay_ms", 12, minimum=0)
+    delay = _integer(injection, "character_delay_ms", 25, minimum=0)
     dry_run = _boolean(injection, "dry_run", False)
 
     phrase_map: dict[str, str] = {}
@@ -219,14 +248,7 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
 
     return AppConfig(
         audio=AudioConfig(sample_rate, audio_device, minimum_seconds),
-        transcription=TranscriptionConfig(
-            model,
-            stt_device,
-            compute_type,
-            language_value,
-            beam_size,
-            vad_filter,
-        ),
+        transcription=profile,
         hotkey=HotkeyConfig(combination, suppress),
         target=TargetConfig(allowed),
         injection=InjectionConfig(press_enter, delay, dry_run),

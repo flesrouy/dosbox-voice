@@ -19,6 +19,7 @@ def test_creates_and_loads_default_config(tmp_path: Path) -> None:
     assert loaded.config.transcription.vad_filter is False
     assert loaded.config.hotkey.combination == "f1"
     assert loaded.config.hotkey.suppress is True
+    assert loaded.config.injection.character_delay_ms == 25
     assert loaded.config.target.allowed_executables == (
         "dosbox.exe",
         "dosbox-x.exe",
@@ -73,6 +74,17 @@ map = "m<ENTER>"
     assert config.phrases == {"map": "m<ENTER>"}
 
 
+@pytest.mark.parametrize(("saved_delay", "expected"), [(None, 25), (12, 12), (0, 0)])
+def test_typing_delay_defaults_only_when_omitted(tmp_path: Path, saved_delay, expected) -> None:
+    path = tmp_path / "config.toml"
+    text = "[injection]\npress_enter = false\n"
+    if saved_delay is not None:
+        text += f"character_delay_ms = {saved_delay}\n"
+    path.write_text(text, encoding="utf-8")
+
+    assert load_config(path).config.injection.character_delay_ms == expected
+
+
 def test_rejects_invalid_executable_list(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text("[target]\nallowed_executables = []\n", encoding="utf-8")
@@ -92,3 +104,30 @@ def test_rejects_invalid_beam_size(tmp_path: Path) -> None:
 def test_missing_config_without_create_is_explicit(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="not found"):
         load_config(tmp_path / "missing.toml", create=False)
+
+
+@pytest.mark.parametrize(("model", "precision"), [("rumble", "float32"), ("moonshine-small", "int8")])
+def test_alternative_profiles_validate_before_startup(tmp_path, model, precision):
+    path = tmp_path / "config.toml"
+    text = f'[transcription]\nmodel = "{model}"\ncompute_type = "{precision}"\n'
+    path.write_text(text, encoding="utf-8")
+    assert load_config(path).config.transcription.model == model
+    for incompatible in (
+        'device = "cuda"', 'language = ""', "beam_size = 5",
+        "vad_filter = true", 'compute_type = "float16"',
+    ):
+        prefix = text if not incompatible.startswith("compute_type") else text.split("compute_type")[0]
+        path.write_text(prefix + incompatible + "\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match="requires device"):
+            load_config(path)
+
+
+def test_vocabulary_context_is_bounded_and_rumble_only(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[transcription]\nmodel="rumble"\ncompute_type="float32"\ncontext="Roger Wilco, access card"\nuse_corrections=true\n')
+    config = load_config(path).config.transcription
+    assert config.context == "Roger Wilco, access card" and config.use_corrections
+    for text in ('context="Roger Wilco"', f'context="{ "x" * 1001 }"'):
+        path.write_text("[transcription]\n" + text)
+        with pytest.raises(ConfigError, match="context"):
+            load_config(path)

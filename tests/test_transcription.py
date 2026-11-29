@@ -7,9 +7,14 @@ import pytest
 
 from dosbox_voice.configuration import TranscriptionConfig
 from dosbox_voice.transcription import (
+    AlternativeModelManager,
+    AlternativeTranscriber,
     TranscriptionError,
     WhisperModelManager,
     WhisperTranscriber,
+    create_model_manager,
+    create_transcriber,
+    prepare_configured_model,
 )
 
 
@@ -206,3 +211,99 @@ def test_fast_decode_options_apply_to_warmup_and_transcription() -> None:
         assert options["best_of"] == 1
         assert options["vad_filter"] is False
         assert options["condition_on_previous_text"] is False
+
+
+class FakeAdapter:
+    def __init__(self, path: Path, *, ready: bool = True) -> None:
+        self.model_path = path
+        self.cache_root = path
+        self.state_root = path
+        self.ready = ready
+        self.calls = []
+        self.audio = []
+
+    def check_ready(self):
+        self.calls.append("check")
+        if not self.ready:
+            raise RuntimeError("Missing local model files")
+
+    def load(self):
+        self.check_ready()
+        self.calls.append("load")
+
+    def prepare(self):
+        self.calls.append("prepare-download")
+        self.ready = True
+
+    def transcribe(self, samples):
+        self.audio.append(samples.copy())
+        return "  Hello   there. "
+
+    def close(self):
+        self.calls.append("close")
+
+
+@pytest.mark.parametrize(("key", "precision"), [("rumble", "float32"), ("moonshine-small", "int8")])
+def test_alternative_runtime_reuses_local_adapter_and_normalizes_text(tmp_path, key, precision):
+    config = TranscriptionConfig(model=key, compute_type=precision)
+    adapter = FakeAdapter(tmp_path)
+    manager = AlternativeModelManager(config, adapter_factory=lambda name: adapter)
+    runtime = AlternativeTranscriber(config, manager=manager, sample_rate=48000)
+    runtime.load()
+    runtime.warm()
+    assert runtime.transcribe(np.ones(48000, dtype=np.float32)) == "Hello there."
+    assert [len(audio) for audio in adapter.audio] == [4000, 16000]
+    assert all(audio.dtype == np.float32 for audio in adapter.audio)
+    assert adapter.calls.count("load") == 1
+    assert "prepare-download" not in adapter.calls
+    assert runtime.loaded
+    runtime.close()
+    runtime.close()
+    assert not runtime.loaded
+    assert adapter.calls.count("close") == 1
+
+
+def test_missing_alternative_files_never_download_during_runtime(tmp_path):
+    adapter = FakeAdapter(tmp_path, ready=False)
+    manager = AlternativeModelManager(
+        TranscriptionConfig(model="rumble", compute_type="float32"),
+        adapter_factory=lambda key: adapter,
+    )
+    with pytest.raises(TranscriptionError, match="Prepare saved model"):
+        manager.load_runtime()
+    assert adapter.calls == ["check", "close"]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_explicit_preparation_dispatches_and_reuses_cached_alternative(tmp_path, cached):
+    config = TranscriptionConfig(model="rumble", compute_type="float32")
+    adapter = FakeAdapter(tmp_path, ready=cached)
+    manager = AlternativeModelManager(config, adapter_factory=lambda key: adapter)
+    result = prepare_configured_model(config, manager=manager, output=lambda text: None)
+    assert result.model_path == tmp_path
+    assert result.downloaded_or_repaired is not cached
+    assert ("prepare-download" in adapter.calls) is not cached
+    assert adapter.calls[-1] == "close"
+
+
+def test_backend_dispatch_preserves_whisper_and_rejects_incompatible_alternative():
+    assert isinstance(create_transcriber(TranscriptionConfig()), WhisperTranscriber)
+    assert isinstance(create_model_manager(TranscriptionConfig()), WhisperModelManager)
+    for model, precision in (("rumble", "float32"), ("moonshine-small", "int8")):
+        config = TranscriptionConfig(model=model, compute_type=precision)
+        assert isinstance(create_transcriber(config), AlternativeTranscriber)
+        assert isinstance(create_model_manager(config), AlternativeModelManager)
+        with pytest.raises(TranscriptionError, match="requires device"):
+            create_transcriber(replace(config, beam_size=5))
+
+
+def test_alternative_transcription_failure_is_visible_and_releases_model(tmp_path):
+    config = TranscriptionConfig(model="moonshine-small")
+    adapter = FakeAdapter(tmp_path)
+    runtime = AlternativeTranscriber(
+        config, manager=AlternativeModelManager(config, adapter_factory=lambda key: adapter),
+    )
+    with pytest.raises(TranscriptionError, match="finite mono"):
+        runtime.transcribe(np.array([np.nan], dtype=np.float32))
+    runtime.close()
+    assert adapter.calls[-1] == "close"

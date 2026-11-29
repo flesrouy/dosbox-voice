@@ -21,6 +21,13 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
 build = ["pyinstaller>=6.11,<7"]
+benchmark = [
+    "transformers==5.24.1",
+    "torch==2.15.0",
+    "soxr>=0.5,<1",
+    "Jinja2>=3.1.6,<4",
+    "moonshine-voice==0.1.6",
+]
 
 [project.scripts]
 dosbox-voice = "dosbox_voice.cli:main"
