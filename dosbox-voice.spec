@@ -27,6 +27,7 @@ if "rumble" in requested:
     optional_packages += [
         ("torch", "torch"), ("transformers", "transformers"),
         ("soxr", "soxr"), ("jinja2", "Jinja2"),
+        ("peft", "peft"), ("accelerate", "accelerate"),
     ]
 if "moonshine" in requested:
     optional_packages += [("moonshine_voice", "moonshine-voice")]

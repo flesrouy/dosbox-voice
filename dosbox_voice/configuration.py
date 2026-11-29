@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,12 +30,17 @@ class TranscriptionConfig:
     vad_filter: bool = False
     context: str = ""
     use_corrections: bool = False
+    rumble_adapter: str = ""
 
 
 ALTERNATIVE_MODELS = {"rumble": "float32", "moonshine-small": "int8"}
 
 
 def validate_transcription_profile(config: TranscriptionConfig) -> None:
+    if not isinstance(config.rumble_adapter, str) or (
+        config.rumble_adapter and (config.model != "rumble" or not re.fullmatch(r"[0-9a-f]{32}", config.rumble_adapter))
+    ):
+        raise ConfigError("Trained Rumble must be a validated 32-character identifier, or blank for the original; other models cannot use it.")
     if not isinstance(config.use_corrections, bool):
         raise ConfigError("transcription.use_corrections must be a boolean")
     if not isinstance(config.context, str) or len(config.context) > 1000:
@@ -58,6 +64,7 @@ def validate_transcription_profile(config: TranscriptionConfig) -> None:
 class HotkeyConfig:
     combination: str = "f1"
     suppress: bool = True
+    flag_miss: str = "f8"
 
 
 @dataclass(frozen=True)
@@ -103,6 +110,7 @@ DEFAULT_CONFIG_TEXT = """# DOSBox Voice configuration
 [hotkey]
 combination = "f1"
 suppress = true
+flag_miss = "f8"
 
 [audio]
 sample_rate = 16000
@@ -211,11 +219,16 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
     vad_filter = _boolean(transcription, "vad_filter", False)
     context = transcription.get("context", "")
     use_corrections = _boolean(transcription, "use_corrections", False)
-    profile = TranscriptionConfig(model, stt_device, compute_type, language_value, beam_size, vad_filter, context, use_corrections)
+    rumble_adapter = transcription.get("rumble_adapter", "")
+    profile = TranscriptionConfig(model, stt_device, compute_type, language_value, beam_size, vad_filter, context, use_corrections, rumble_adapter)
     validate_transcription_profile(profile)
 
     combination = _string(hotkey, "combination", "f1")
     suppress = _boolean(hotkey, "suppress", True)
+    flag_miss = hotkey.get("flag_miss", "f8")
+    if not isinstance(flag_miss, str):
+        raise ConfigError("hotkey.flag_miss must be a single key, or empty to disable.")
+    flag_miss = flag_miss.strip()
     allowed_raw = target.get(
         "allowed_executables",
         [
@@ -249,7 +262,7 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
     return AppConfig(
         audio=AudioConfig(sample_rate, audio_device, minimum_seconds),
         transcription=profile,
-        hotkey=HotkeyConfig(combination, suppress),
+        hotkey=HotkeyConfig(combination, suppress, flag_miss),
         target=TargetConfig(allowed),
         injection=InjectionConfig(press_enter, delay, dry_run),
         phrases=phrase_map,

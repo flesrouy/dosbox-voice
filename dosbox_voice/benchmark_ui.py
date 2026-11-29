@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import tkinter as tk
+from concurrent.futures import Future, ThreadPoolExecutor
 from tkinter import messagebox, ttk
 from typing import Any
 
 from dosbox_voice.benchmark import PROMPTS
-from dosbox_voice.benchmark_models import PROFILES, readiness
+from dosbox_voice.benchmark_models import PROFILES, Readiness, readiness
 from dosbox_voice.action_toolbar import ActionToolbar
 
 
@@ -18,10 +19,19 @@ class BenchmarkView:
         self.recording_set = tk.StringVar(value="No recording set open")
         self.prompt = tk.StringVar()
         self.reference = tk.StringVar()
-        self._readiness = {profile.key: readiness(profile.key) for profile in PROFILES}
+        self._readiness = {
+            profile.key: Readiness(False, False, "Checking local model availability...")
+            for profile in PROFILES
+        }
+        self._availability_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-availability")
+        self._availability_future: Future[dict[str, Readiness]] | None = None
+        self._initial_availability = True
+        self._availability_poll: str | None = None
+        self._availability_closed = False
+        self.frame = frame
         self.selected = {
             profile.key: tk.BooleanVar(
-                value=profile.beam != 5 and self._readiness[profile.key].can_compare,
+                value=False,
             ) for profile in PROFILES
         }
         self.mode = tk.StringVar(value="Quick: 1 pass")
@@ -231,6 +241,12 @@ class BenchmarkView:
         self.comparison_page.bind("<Configure>", lambda event: self.comparison_note.configure(
             wraplength=max(160, event.width - 16),
         ))
+        frame.bind("<Destroy>", self._close_availability, add="+")
+        for check in self.checks:
+            check.state(["disabled"])
+        for button in (*self.action_buttons["prepare"], self.buttons["compare"]):
+            button.state(["disabled"])
+        self.refresh()
 
     def _model_count(self) -> None:
         self.models_button.configure(text=f"Models ({len(self.keys())} selected)...")
@@ -245,6 +261,32 @@ class BenchmarkView:
         )
         if self.results.column("#0", "width") != width:
             self.results.column("#0", width=width)
+
+    def _close_availability(self, event: tk.Event) -> None:
+        if event.widget is not self.frame:
+            return
+        self._availability_closed = True
+        if self._availability_poll is not None:
+            self.frame.after_cancel(self._availability_poll)
+            self._availability_poll = None
+        self._availability_worker.shutdown(wait=False, cancel_futures=True)
+
+    def _poll_availability(self) -> None:
+        self._availability_poll = None
+        future = self._availability_future
+        if self._availability_closed or future is None:
+            return
+        if not future.done():
+            self._availability_poll = self.frame.after(50, self._poll_availability)
+            return
+        self._availability_future = None
+        self._readiness = future.result()
+        for profile in PROFILES:
+            self._statuses[profile.key].set(self._readiness[profile.key].message)
+            if self._initial_availability:
+                self.selected[profile.key].set(profile.beam != 5 and self._readiness[profile.key].can_compare)
+        self._initial_availability = False
+        self._model_count()
 
     def _show_models(self) -> None:
         self.models_window.deiconify()
@@ -264,9 +306,14 @@ class BenchmarkView:
         return [profile.key for profile in PROFILES if self.selected[profile.key].get()]
 
     def refresh(self) -> None:
-        for profile in PROFILES:
-            self._readiness[profile.key] = readiness(profile.key)
-            self._statuses[profile.key].set(self._readiness[profile.key].message)
+        if self._availability_closed or self._availability_future is not None:
+            return
+        self._availability_future = self._availability_worker.submit(
+            lambda: {profile.key: readiness(profile.key) for profile in PROFILES},
+        )
+        for status in self._statuses.values():
+            status.set("Checking local model availability...")
+        self._availability_poll = self.frame.after(50, self._poll_availability)
 
     def _details(self, event: Any = None) -> None:
         selected = self.results.selection()
@@ -373,8 +420,11 @@ class BenchmarkView:
         self.buttons["wizard"].configure(
             text="Resume automatic reading" if controller.wizard_paused else "Read prompts automatically",
         )
+        checking = self._availability_future is not None
         for check in self.checks:
-            check.state(["!disabled"] if editable else ["disabled"])
+            check.state(["!disabled"] if editable and not checking else ["disabled"])
+        if checking:
+            self.buttons["refresh"].state(["disabled"])
         self.reference_entry.state(["!disabled"] if idle else ["disabled"])
         self.mode_choice.configure(state="readonly" if editable else "disabled")
         keys = self.keys()
@@ -382,17 +432,19 @@ class BenchmarkView:
         ready = bool(keys) and not blocked
         can_prepare = bool(keys) and all(self._readiness[key].can_prepare for key in keys)
         for button in self.action_buttons["prepare"]:
-            button.state(["!disabled"] if runnable and can_prepare else ["disabled"])
+            button.state(["!disabled"] if runnable and can_prepare and not checking else ["disabled"])
         if blocked and can_prepare:
             if not self.prepare_button.winfo_manager():
                 self.prepare_button.pack(side="left", padx=8, before=self.mode_choice)
         else:
             self.prepare_button.pack_forget()
-        self.buttons["compare"].state(["!disabled"] if enabled["compare"] and ready else ["disabled"])
+        self.buttons["compare"].state(["!disabled"] if enabled["compare"] and ready and not checking else ["disabled"])
         if not editable:
             note = "Wait for the current benchmark work to finish, or cancel it."
         elif not startup_ready:
             note = "Wait for application startup or gameplay model preparation to finish."
+        elif checking:
+            note = "Checking local model availability; no model is loaded or downloaded."
         elif controller.corpus is None:
             note = "Open saved recordings or record the prompts before comparing."
         elif not controller.corpus.complete:
@@ -420,7 +472,7 @@ class BenchmarkView:
         if tuple(self.results["displaycolumns"]) != displaycolumns:
             self.results.configure(displaycolumns=displaycolumns)
             self._fit_model_column()
-        if report is not None and editable and ready and enabled["compare"]:
+        if report is not None and editable and ready and not checking and enabled["compare"]:
             note = (
                 "Word errors: lower is better. Commands matched: exact matches, higher is better. "
                 + (

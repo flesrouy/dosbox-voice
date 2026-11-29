@@ -35,6 +35,8 @@ def open_console(stack: ExitStack) -> tuple[TextIO, TextIO]:
 
 def run_desktop(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if "--training-worker" in args:
+        return cli.main(args)
     path = desktop_log_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

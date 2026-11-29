@@ -18,6 +18,8 @@ class FakeKeyboard:
     def parse_hotkey(self, combination: str) -> tuple:
         if combination == "f1":
             return (((59,),),)
+        if combination == "f8":
+            return (((66,),),)
         if combination == "ctrl+alt+space":
             return (((29,), (56,), (57,)),)
         raise ValueError("unknown key")
@@ -129,3 +131,26 @@ def test_disabled_monitor_discards_events_and_rearms_cleanly() -> None:
     assert hotkey.get(0).kind is HotkeyEventKind.PRESSED
     assert hotkey.get(0).kind is HotkeyEventKind.RELEASED
     assert hotkey.get(0) is None
+
+
+def test_miss_hotkey_survives_processing_and_does_not_start_recording():
+    keyboard = FakeKeyboard()
+    hotkey = GlobalPushToTalk("f1", suppress=True, flag_miss="f8", keyboard_module=keyboard)
+    hotkey.install()
+    callback = keyboard.hook_key_calls[1][1]
+    callback(SimpleNamespace(event_type=keyboard.KEY_DOWN))
+    hotkey.set_enabled(False)
+    callback(SimpleNamespace(event_type=keyboard.KEY_DOWN))
+    callback(SimpleNamespace(event_type=keyboard.KEY_UP))
+    assert hotkey.get(0).kind is HotkeyEventKind.FLAG_MISS
+    assert hotkey.get(0) is None
+    hotkey.close()
+    assert keyboard.unhook_calls == [item[3] for item in keyboard.hook_key_calls]
+
+
+def test_miss_hotkey_conflict_rejected_before_install():
+    keyboard = FakeKeyboard()
+    hotkey = GlobalPushToTalk("f1", suppress=True, flag_miss="f1", keyboard_module=keyboard)
+    with pytest.raises(HotkeyError, match="overlap"):
+        hotkey.install()
+    assert not keyboard.hook_key_calls

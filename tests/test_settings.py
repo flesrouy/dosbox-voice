@@ -59,6 +59,17 @@ def test_unsuppressed_combination_can_be_saved() -> None:
     assert config.phrases == {}
 
 
+@pytest.mark.parametrize("key", ["f1", "ctrl+f8", "not-a-real-key"])
+def test_miss_shortcut_is_validated_before_saving(key):
+    with pytest.raises(HotkeyError):
+        build_settings_text(DEFAULT_CONFIG_TEXT, {"hotkey": {"flag_miss": key}}, "")
+
+
+def test_miss_shortcut_can_be_disabled():
+    _, config = build_settings_text(DEFAULT_CONFIG_TEXT, {"hotkey": {"flag_miss": ""}}, "")
+    assert config.hotkey.flag_miss == ""
+
+
 def test_retained_phrase_comments_are_preserved() -> None:
     original = DEFAULT_CONFIG_TEXT.replace(
         'inventory = "i<ENTER>"', '# Inventory shortcut\ninventory = "i<ENTER>" # keep',

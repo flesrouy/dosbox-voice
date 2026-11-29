@@ -24,6 +24,596 @@ def run_isolated_desktop_case(node_id: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def wait_for_model_availability(root, benchmark):
+    import time
+
+    deadline = time.monotonic() + 5
+    while benchmark._availability_future is not None and time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.01)
+    assert benchmark._availability_future is None
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_settings_render_while_model_availability_is_pending(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import threading
+    import tkinter as tk
+    from dosbox_voice import benchmark_ui
+    from dosbox_voice.benchmark_models import Readiness
+    from dosbox_voice.settings_ui import SettingsView
+
+    gate, started = threading.Event(), threading.Event()
+    ui_thread = threading.get_ident()
+
+    def availability(key):
+        assert threading.get_ident() != ui_thread
+        started.set()
+        assert gate.wait(5), "Availability worker was not released."
+        return Readiness(True, True, "Local files ready")
+
+    monkeypatch.setattr(benchmark_ui, "readiness", availability)
+    root = tk.Tk()
+    destroyed = False
+    try:
+        view = SettingsView(root, AppConfig(), tmp_path / "config.toml", force_dry_run=True)
+        assert started.wait(1)
+        rendered = []
+        root.after_idle(lambda: rendered.append(True))
+        root.update()
+        assert rendered and view.benchmark._availability_future is not None
+        assert view.benchmark.buttons["compare"].instate(["disabled"])
+        assert all(check.instate(["disabled"]) for check in view.benchmark.checks)
+        gate.set()
+        wait_for_model_availability(root, view.benchmark)
+        assert "rumble" in view.benchmark.keys() and "base.en-beam5" not in view.benchmark.keys()
+        view.benchmark.selected["rumble"].set(False)
+        view.benchmark.refresh()
+        wait_for_model_availability(root, view.benchmark)
+        assert "rumble" not in view.benchmark.keys()
+        gate.clear()
+        view.benchmark.refresh()
+        root.destroy()
+        destroyed = True
+        assert view.benchmark._availability_closed
+    finally:
+        gate.set()
+        if not destroyed:
+            root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_guided_test_panel_preserves_raw_output_and_spacious_actions(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    from dosbox_voice.app import SpeechPreview
+    from dosbox_voice.mapping import TextAction
+    from dosbox_voice import settings_ui
+    from dosbox_voice.configuration import InjectionConfig
+
+    root = tk.Tk()
+    try:
+        root.tk.call("tk", "scaling", 1.8)
+        monkeypatch.setattr(settings_ui, "desktop_work_area", lambda _: (0, 0, 800, 600))
+        config = AppConfig(injection=InjectionConfig(dry_run=False))
+        view = settings_ui.SettingsView(root, config, tmp_path / "config.toml", force_dry_run=False)
+        view.select("test")
+        preview = SpeechPreview("open the damaged gate", None, (TextAction("open the damaged gate"),),
+                                1.25, 0.125, "open the damage gate")
+        view.update_test(config, state="result", message="Preview ready", preview=preview,
+                         ready=True, pending_send=False)
+        root.update()
+        content = view.test_output.get("1.0", "end")
+        assert "Heard (raw):\nopen the damage gate" in content
+        assert "Output after corrections:\nopen the damaged gate" in content
+        assert "Proposed keyboard input:" in content and "125 ms" in content
+        assert "Saved profile:" not in content and view.send_test_button.instate(["!disabled"])
+        assert view.test_output.winfo_height() >= 60
+        for buttons in (
+            (view.record_test_button, view.stop_test_button, view.review_button),
+            (view.send_test_button, view.cancel_send_button, view.test_details_button),
+        ):
+            for left, right in zip(buttons, buttons[1:]):
+                assert right.winfo_rootx() - left.winfo_rootx() - left.winfo_width() >= 12
+            for button in buttons:
+                assert button.winfo_rootx() + button.winfo_width() <= view.test_card.winfo_rootx() + view.test_card.winfo_width()
+                assert button.winfo_rooty() + button.winfo_height() <= view.test_card.winfo_rooty() + view.test_card.winfo_height()
+        view.test_details_button.invoke()
+        assert "Saved profile:" in view.test_output.get("1.0", "end")
+        view.test_details_button.invoke()
+        assert "Saved profile:" not in view.test_output.get("1.0", "end")
+        view.update_test(config, state="countdown", message="Sending in 3 seconds", preview=preview,
+                         ready=True, pending_send=True)
+        assert view.record_test_button.instate(["disabled"]) and view.cancel_send_button.instate(["!disabled"])
+        assert view.test_cue.get() == "Sending in 3 seconds"
+        for state in ("recording", "transcribing", "sending", "sent"):
+            view.update_test(config, state=state, message=state, preview=preview,
+                             ready=True, pending_send=False)
+            root.update()
+            assert view.test_output.winfo_height() >= 60
+            assert view.stop_test_button.instate(["!disabled"]) == (state == "recording")
+        dry_run = replace(config, injection=replace(config.injection, dry_run=True))
+        view.update_test(dry_run, state="result", message="Preview ready", preview=preview,
+                         ready=True, pending_send=False)
+        assert view.send_test_button.instate(["disabled"])
+        view.update_test(config, state="error", message="Microphone could not open", preview=None,
+                         ready=False, pending_send=False)
+        assert "Microphone could not open" in view.test_output.get("1.0", "end")
+        assert view.record_test_button.instate(["disabled"])
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_speech_pages_share_chrome_and_activate_without_slow_repainting(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import time
+    import tkinter as tk
+    from tkinter import ttk
+    from dosbox_voice import benchmark_ui, settings_ui
+    from dosbox_voice.benchmark_models import Readiness
+    from dosbox_voice.calibration import CalibrationController
+    from dosbox_voice.failure_recordings import FailureRecordingStore
+    from dosbox_voice.guided_ui import configure_guided_styles
+    from dosbox_voice.review_ui import CalibrationWindow
+    from dosbox_voice.tray import RuntimeController
+
+    monkeypatch.setattr(benchmark_ui, "readiness", lambda _: Readiness(False, False, "Not prepared"))
+    monkeypatch.setattr(settings_ui, "desktop_work_area", lambda _: (0, 0, 800, 600))
+    root = tk.Tk()
+    try:
+        root.tk.call("tk", "scaling", 1.8)
+        config = AppConfig()
+        view = settings_ui.SettingsView(root, config, tmp_path / "config.toml", force_dry_run=True)
+        panel = CalibrationWindow(root, CalibrationController(
+            RuntimeController(config), FailureRecordingStore(tmp_path / "recordings"),
+        ), parent=view.speech_bodies["calibration"])
+        panel.open()
+        view.select("transcription")
+        root.update()
+        wait_for_model_availability(root, view.benchmark)
+        style = ttk.Style(root)
+        chrome = []
+        for key in ("model", "test", "calibration"):
+            started = time.perf_counter()
+            view.speech_notebook.select(view.speech_pages[key])
+            root.update()
+            assert time.perf_counter() - started < 1.0, f"{key} activation exceeded one second"
+            header, body = view.speech_headers[key], view.speech_bodies[key]
+            title, subtitle = header.winfo_children()
+            assert title.winfo_ismapped() and subtitle.winfo_ismapped()
+            assert body.winfo_ismapped() and view.mode.winfo_ismapped()
+            chrome.append((
+                header.winfo_rootx(), header.winfo_rooty(), header.winfo_width(), header.winfo_height(),
+                title.winfo_x(), title.winfo_y(), style.lookup(title.cget("style"), "font"),
+                style.lookup(title.cget("style"), "background"), body.cget("style"), str(body.cget("padding")),
+            ))
+        assert chrome[0] == chrome[1] == chrome[2]
+        assert view.stop_test_button.winfo_reqheight() == panel.start_button.winfo_reqheight()
+        for actions, first, second in (
+            (view.test_actions, view.record_test_button, view.stop_test_button),
+            (panel.actions, panel.audit_button, panel.start_button),
+        ):
+            assert second.winfo_x() - first.winfo_x() - first.winfo_width() == 12
+            assert actions.winfo_manager()
+        theme_changes = []
+        root.bind("<<ThemeChanged>>", lambda _: theme_changes.append(True), add="+")
+        configure_guided_styles(root)
+        for status in ("Ready", "Paused", "Error", "Loading model"):
+            view.update_runtime(status, paused=status == "Paused", dry_run=True, forced=True, testing=True)
+            root.update()
+        assert theme_changes == []
+        assert panel.audit_page._compact
+        cue_writes = []
+        panel.cue.trace_add("write", lambda *_: cue_writes.append(True))
+        for _ in range(2):
+            panel.update()
+            root.update()
+        assert cue_writes == []
+        assert not panel.audit_page.body_label.winfo_ismapped()
+        for widget in panel.audit_page.winfo_children():
+            if widget.winfo_ismapped():
+                assert widget.winfo_y() + widget.winfo_height() <= panel.audit_page.winfo_height()
+        before = [(widget.winfo_x(), widget.winfo_y(), widget.winfo_width(), widget.winfo_height())
+                  for widget in (view.speech_headers["calibration"], panel.actions, panel.audit_page)]
+        for _ in range(2):
+            root.withdraw()
+            root.update()
+            started = time.perf_counter()
+            root.deiconify()
+            panel.open()
+            root.update()
+            assert time.perf_counter() - started < 1.0
+        assert before == [(widget.winfo_x(), widget.winfo_y(), widget.winfo_width(), widget.winfo_height())
+                          for widget in (view.speech_headers["calibration"], panel.actions, panel.audit_page)]
+        assert theme_changes == []
+        root.geometry("1000x760")
+        root.update()
+        assert not panel.audit_page._compact and panel.audit_page.body_label.winfo_ismapped()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Opt-in Windows desktop test",
+)
+def test_flagged_miss_review_confirms_reference_without_copying_audio(tmp_path, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingStore
+    from dosbox_voice.review_ui import FailureReviewWindow
+    from dosbox_voice.tray import RuntimeController
+
+    store = FailureRecordingStore(tmp_path / "recordings")
+    runtime = RuntimeController(AppConfig())
+    key = store.save(FailureRecording(AudioClip(np.full(8000, 0.1), 16000, 0.5),
+                                     "open damage gate", runtime.config.transcription), "", needs_review=True)
+    runtime.last_recording = store.load(key)
+    audio = (store.root / f"{key}.wav").read_bytes()
+    root = tk.Tk()
+    try:
+        window = FailureReviewWindow(root, runtime, store)
+        window.open()
+        root.update()
+        assert window.reference.get() == ""
+        assert "FLAGGED" in window.table.item(key, "values")[0]
+        window.reference.set("open the damaged gate")
+        window.save()
+        window.close()
+        window.open()
+        assert window.reference.get() == "open the damaged gate"
+        assert not window.current.needs_review
+        assert store.keys() == [key] and (store.root / f"{key}.wav").read_bytes() == audio
+        window.close()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Opt-in Windows desktop test",
+)
+def test_miss_confirmation_prefills_raw_text_and_keeps_deferred_clips_unreviewed(tmp_path, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingError, FailureRecordingStore
+    from dosbox_voice.review_ui import MissConfirmationWindow
+
+    store = FailureRecordingStore(tmp_path / "recordings")
+    clip = AudioClip(np.full(8000, 0.1), 16000, 0.5)
+    key = store.save(FailureRecording(clip, "open the damage gate", AppConfig().transcription), "", needs_review=True)
+    second = store.save(FailureRecording(clip, "different words", AppConfig().transcription), "", needs_review=True)
+    original = (store.root / f"{key}.wav").read_bytes()
+    closed = []
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.tk.call("tk", "scaling", 1.8)
+        dialog = MissConfirmationWindow(root, store, key, lambda: closed.append(key))
+        root.update()
+        assert dialog.window.winfo_viewable()
+        assert dialog.window.winfo_width() <= 752 and dialog.window.winfo_height() <= 504
+        assert dialog.reference.get("1.0", "end-1c") == "open the damage gate"
+        assert store.load(key).reference == "" and store.load(key).needs_review
+        dialog.reference.delete("1.0", "end")
+        with pytest.raises(FailureRecordingError, match="actually said"):
+            dialog.save()
+        assert store.load(key).needs_review and not dialog.closed
+        dialog.reference.insert("1.0", "open the damaged gate")
+        dialog.save()
+        assert closed == [key]
+        assert store.load(key).reference == "open the damaged gate" and not store.load(key).needs_review
+        assert (store.root / f"{key}.wav").read_bytes() == original
+        assert store.load(second).needs_review
+        deferred = MissConfirmationWindow(root, store, second, lambda: closed.append(second))
+        deferred.close()
+        assert store.load(second).reference == "" and store.load(second).needs_review
+    finally:
+        root.destroy()
+
+
+def training_collection(tmp_path, monkeypatch, *, clips=28):
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.calibration import CalibrationController, GAME_PROMPTS, command_words
+    from dosbox_voice.calibration_analysis import analyze
+    from dosbox_voice.configuration import TranscriptionConfig
+    from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingStore
+    from dosbox_voice.tray import RuntimeController
+    from dosbox_voice import training_ui
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setattr(training_ui, "training_dependencies", lambda: None)
+    profile = TranscriptionConfig(model="rumble", compute_type="float32")
+    runtime = RuntimeController(AppConfig(transcription=profile))
+    runtime.status = "Ready"
+    runtime.preview_mode.set()
+    store = FailureRecordingStore(tmp_path / "recordings")
+    collection = CalibrationController(runtime, store)
+    collection.game, collection.round, collection.state, collection.active = "Space Quest", 2, "between", True
+    collection.prompts = [{"text": text, "source": text, "reason": "Baseline", "focus": ""} for text in GAME_PROMPTS[collection.game]]
+    collection.seen = set(GAME_PROMPTS[collection.game])
+    collection.history = [{"round": 1}]
+    for index in range(clips):
+        text = f"examine object {index}"
+        samples = np.sin(np.arange(8000, dtype=np.float32) * (0.01 + index * 0.001)) * 0.2
+        samples[:800] = samples[-800:] = 0
+        key = store.save(FailureRecording(AudioClip(samples, 16000, 0.5), text, profile), text)
+        collection.evidence.append({
+            "key": key, "reference": text, "transcript": text, "source": text,
+            "eligible": True, "round": 1, "errors": [],
+        })
+    collection.analysis = analyze(collection.evidence, [], 1, command_words)
+    return runtime, collection
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_tempo_diagnostic_resumes_pace_labels_and_prepares_balanced_independent_evaluation(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    import time
+    from tkinter import ttk
+    from collections import Counter
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording
+    from dosbox_voice.review_ui import CalibrationWindow
+    from dosbox_voice.training_ui import TrainingWindow
+    from dosbox_voice.app import SpeechPreview
+    from dosbox_voice import review_ui
+
+    runtime, controller = training_collection(tmp_path, monkeypatch)
+    monkeypatch.setattr(review_ui.messagebox, "askokcancel", lambda *args, **kwargs: True)
+    root = tk.Tk()
+    try:
+        root.geometry("540x376")
+        root.tk.call("tk", "scaling", 1.8)
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
+        parent = ttk.Frame(root)
+        parent.grid(row=0, column=0, sticky="nsew")
+        main = CalibrationWindow(root, controller, parent=parent, activate=lambda _: pytest.fail("No activation requested"))
+        main.open()
+        controller._checkpoint()
+        main.analyze_saved(tempo=True)
+        deadline = time.monotonic() + 5
+        while controller.auditing and time.monotonic() < deadline:
+            controller.poll()
+            main.update()
+            root.update()
+            time.sleep(0.01)
+        assert controller.audit_report.diagnostic_kind == "tempo"
+        main.recommended_button.invoke()
+        assert len(controller.prompts) == 9 and len({item["text"] for item in controller.prompts}) == 3
+        run = controller.prompts[0]["tempo_run"]
+        for index in range(9):
+            prompt = controller.prompt
+            transcript = "a different result" if index == 1 else prompt
+            samples = np.sin(np.arange(8000, dtype=np.float32) * (0.1 + index * 0.002)) * 0.2
+            samples[:1600] = samples[-1600:] = 0
+            runtime.last_recording = FailureRecording(AudioClip(samples, 16000, 0.5), transcript, controller.profile)
+            runtime.latest_preview = SpeechPreview(transcript, None, (), 0.5, 0.1, transcript)
+            runtime.recording_revision += 1
+            runtime.test_state = "result"
+            controller.state = "transcribing"
+            controller.poll()
+            if index == 1:
+                assert controller.state == "review"
+                controller.cancel()
+                controller.start(controller.game, "Raw recognition", resume=True)
+                assert controller.recording.tempo.condition == "faster"
+                assert controller.recording.tempo.run == run
+                controller.accept(prompt)
+            main.update()
+            root.update()
+            for widget in main.window.winfo_children():
+                if widget.winfo_ismapped():
+                    assert widget.winfo_y() + widget.winfo_height() <= main.window.winfo_height()
+        assert controller.completed and not controller.active
+        assert len(controller.evidence) == 37 and runtime.config.transcription.rumble_adapter == ""
+        assert sum(item.get("tempo", {}).get("run") == run for item in controller.evidence) == 9
+        from dosbox_voice.recording_audit import RecordingAudit
+        controller.audit_report = RecordingAudit(
+            controller.profile, (), "Synthetic supported-pace layout.", "tuning", [], [],
+            {"usable": 37, "exact": 36, "contexts": 31}, "tempo",
+            {"complete": 3, "supported": True, "capture": False,
+             "conditions": {condition: {"matched": 3 if condition == "natural" else 1, "clips": 3}
+                            for condition in ("natural", "faster", "varied")}},
+        )
+        main.update()
+        root.update()
+        for widget in main.audit_page.winfo_children():
+            if widget.winfo_ismapped():
+                assert widget.winfo_y() + widget.winfo_height() <= main.audit_page.winfo_height()
+        flow = TrainingWindow(root, controller, lambda _: pytest.fail("No activation requested"), parent=parent)
+        root.update()
+        assert flow.tempo_evaluation and flow.process is None
+        assert Counter(item["tempo_condition"] for item in flow.final.reserved) == {"natural": 4, "faster": 2, "varied": 2}
+        flow.record_button.invoke()
+        root.update()
+        assert "Faster, steady pace" in flow.cue.get()
+        for widget in flow.capture_page.winfo_children():
+            if widget.winfo_ismapped():
+                assert widget.winfo_y() + widget.winfo_height() <= flow.capture_page.winfo_height()
+        flow.close()
+    finally:
+        controller.cancel()
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_saved_audit_runs_without_a_model_and_starts_only_an_explicit_inline_diagnostic(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    import time
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording
+    from dosbox_voice.review_ui import CalibrationWindow
+    from dosbox_voice import settings_ui, review_ui
+
+    runtime, collection = training_collection(tmp_path, monkeypatch)
+    profile = runtime.config.transcription
+    for index in range(11):
+        text = "look behind the damaged control panel"
+        samples = np.zeros(8000, dtype=np.float32)
+        samples[2000:6000] = np.sin(np.arange(4000, dtype=np.float32) * (0.08 + index * 0.001)) * 0.2
+        collection.store.save(FailureRecording(AudioClip(samples, 16000, 0.5),
+                                              text.replace("damaged", "damage") if index < 3 else text, profile), text)
+    collection._checkpoint()
+    collection.active, collection.state = False, "idle"
+    runtime.status = "Model not loaded"
+    consent = []
+    monkeypatch.setattr(review_ui.messagebox, "askokcancel", lambda title, *args, **kwargs: consent.append(title) or True)
+    root = tk.Tk()
+    try:
+        root.tk.call("tk", "scaling", 1.8)
+        monkeypatch.setattr(settings_ui, "desktop_work_area", lambda root: (0, 0, 800, 600))
+        view = settings_ui.SettingsView(root, runtime.config, tmp_path / "config.toml", force_dry_run=True)
+        main = CalibrationWindow(root, collection, parent=view.speech_bodies["calibration"])
+        view.select("calibration")
+        main.open()
+        root.update()
+        size = root.winfo_width(), root.winfo_height()
+        progress = collection.store._progress_path(profile, collection.game, collection.goal).read_bytes()
+        main.audit_button.invoke()
+        assert collection.auditing and runtime.automatic_recording.is_set()
+        deadline = time.monotonic() + 5
+        while collection.auditing and time.monotonic() < deadline:
+            collection.poll()
+            main.update()
+            root.update()
+            time.sleep(0.01)
+        assert not collection.auditing and collection.audit_report is not None
+        assert collection.audit_report.recommendation == "diagnostic"
+        assert not runtime.automatic_recording.is_set() and runtime.worker is None
+        assert collection.store._progress_path(profile, collection.game, collection.goal).read_bytes() == progress
+        assert consent == [] and main.visible_page is main.audit_page
+        assert not main.audit_output.winfo_ismapped()
+        assert main.audit_page.title.get() == "Check a pattern with new words"
+        report = collection.audit_report
+        assert main.audit_page.values[0].get() == str(report.stats["usable"])
+        assert main.audit_page.values[1].get() == f"{report.stats['exact']}/{report.stats['usable']}"
+        assert all(widget.winfo_class() != "TNotebook" for widget in main.window.winfo_children())
+        assert main.recommended_button.winfo_ismapped()
+        assert (root.winfo_width(), root.winfo_height()) == size
+        for container in (main.window, main.audit_page, main.audit_button.master):
+            for widget in container.winfo_children():
+                if widget.winfo_ismapped():
+                    assert widget.winfo_x() + widget.winfo_width() <= container.winfo_width()
+                    assert widget.winfo_y() + widget.winfo_height() <= container.winfo_height()
+        remapped = []
+        main.recommended_button.bind("<Map>", lambda _: remapped.append("mapped"))
+        main.recommended_button.bind("<Unmap>", lambda _: remapped.append("hidden"))
+        for _ in range(2):
+            main.update()
+            root.update()
+        assert remapped == []
+        runtime.status = "Ready"
+        main.recommended_button.invoke()
+        root.update()
+        assert consent == ["Start recommended diagnostic round?"]
+        assert collection.collection_kind == "diagnostic" and collection.state == "countdown"
+        assert len(collection.prompts) == 6 and collection.history == [{"round": 1}]
+        assert main.visible_page is main.recognition_page
+        assert not any(isinstance(widget, tk.Toplevel) for widget in root.winfo_children())
+        main.close()
+        assert not runtime.automatic_recording.is_set()
+        assert collection.saved_session(collection.game, collection.goal)["collection_kind"] == "diagnostic"
+    finally:
+        collection.cancel()
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_audit_tuning_recommendation_opens_only_the_existing_inline_preparation(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    from tkinter import ttk
+    import numpy as np
+    from threading import Event
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording
+    from dosbox_voice.recording_audit import audit_recordings
+    from dosbox_voice.review_ui import CalibrationWindow
+
+    runtime, collection = training_collection(tmp_path, monkeypatch)
+    for index, (reference, raw) in enumerate((
+        ("follow the changed route", "follow the change route"),
+        ("describe the arranged lanterns", "describe the arrange lanterns"),
+    )):
+        samples = np.zeros(8000, dtype=np.float32)
+        samples[2000:6000] = np.sin(np.arange(4000, dtype=np.float32) * (0.08 + index * 0.001)) * 0.2
+        collection.store.save(FailureRecording(AudioClip(samples, 16000, 0.5), raw, runtime.config.transcription), reference)
+    collection._checkpoint()
+    collection.active, collection.state = False, "idle"
+    collection.audit_report = audit_recordings(
+        collection.store, runtime.config.transcription, seen=collection.seen, lineage=collection.evidence, stop=Event(),
+    )
+    assert collection.audit_report.recommendation == "tuning"
+    root = tk.Tk()
+    try:
+        parent = ttk.Frame(root)
+        parent.pack(fill="both", expand=True)
+        main = CalibrationWindow(root, collection, parent=parent, activate=lambda _: pytest.fail("No candidate exists"))
+        main.open()
+        root.update()
+        main.recommended_button.invoke()
+        flow = collection.training
+        root.update()
+        assert flow is not None and flow.dialog is None
+        assert flow.window.master is parent and flow.process is None
+        assert not runtime.benchmark_active and len(collection.evidence) == 30
+        assert flow.record_button.cget("text") == "Record 8 evaluation clips"
+        flow.close()
+        main.update()
+        root.update()
+        assert main.visible_page is main.audit_page
+        assert runtime.config.transcription.rumble_adapter == ""
+    finally:
+        collection.cancel()
+        root.destroy()
+
+
 @pytest.mark.skipif(
     sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
     reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
@@ -59,7 +649,14 @@ def test_calibration_and_review_fit_small_desktop(tmp_path, monkeypatch, request
             assert dialog.window.winfo_height() <= 504
             for widget in dialog.window.winfo_children():
                 assert widget.winfo_y() + widget.winfo_height() <= dialog.window.winfo_height()
-        assert training.output.winfo_height() >= 60
+        assert training.visible_page is training.audit_page
+        assert not training.audit_output.winfo_ismapped()
+        assert training.audit_page.metrics.winfo_ismapped()
+        training.audit_page.details_button.invoke()
+        root.update()
+        assert training.audit_output.winfo_height() >= 60
+        assert not training.audit_page.metrics.winfo_ismapped()
+        training.audit_page.details_button.invoke()
         assert review.table.winfo_height() >= 100
         calibration.game = "Space Quest"
         calibration.index = max(range(len(GAME_PROMPTS["Space Quest"])), key=lambda i: len(GAME_PROMPTS["Space Quest"][i]))
@@ -76,7 +673,7 @@ def test_calibration_and_review_fit_small_desktop(tmp_path, monkeypatch, request
             AudioClip(np.full(16000, 0.2, dtype=np.float32), 16000, 1),
             "look behind the damage control panel", runtime.config.transcription,
         )
-        embedded = CalibrationWindow(root, calibration, parent=view.speech_pages["calibration"])
+        embedded = CalibrationWindow(root, calibration, parent=view.speech_bodies["calibration"])
         embedded.open()
         root.update()
         assert view.testing
@@ -85,6 +682,21 @@ def test_calibration_and_review_fit_small_desktop(tmp_path, monkeypatch, request
         assert embedded.output.winfo_height() >= 60
         for widget in embedded.window.winfo_children():
             assert widget.winfo_y() + widget.winfo_height() <= embedded.window.winfo_height()
+        for state, message in (("countdown", "Opening microphone; wait for Recording before speaking."),
+                               ("recording", "Recording: read the prompt, then pause for 1.5 seconds."),
+                               ("error", "A runtime error with enough detail to require several lines in the recording pane.")):
+            calibration.state, calibration.message = state, message
+            embedded.update()
+            root.update()
+            assert embedded.output.winfo_height() >= 60
+            for widget in embedded.window.winfo_children():
+                assert widget.winfo_y() + widget.winfo_height() <= embedded.window.winfo_height()
+        assert embedded.stop_button.cget("text") == "Back to setup"
+        embedded.stop_button.invoke()
+        root.update()
+        assert embedded.visible_page is embedded.audit_page and embedded.selectors.winfo_ismapped()
+        calibration.state = "review"
+        embedded.update()
         playback = []
         monkeypatch.setattr(sd, "play", lambda *args: playback.append("play"))
         monkeypatch.setattr(sd, "stop", lambda: playback.append("stop"))
@@ -100,6 +712,335 @@ def test_calibration_and_review_fit_small_desktop(tmp_path, monkeypatch, request
         root.update()
         assert not view.testing and view.footer.winfo_ismapped()
     finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_calibration_has_stable_size_explicit_resume_and_visible_analysis(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    from threading import Event
+    from dosbox_voice import settings_ui, review_ui
+    from dosbox_voice.calibration import CalibrationController, GAME_PROMPTS, command_words
+    from dosbox_voice.calibration_analysis import alignment
+    from dosbox_voice.failure_recordings import FailureRecordingStore
+
+    runtime = SimpleNamespace(
+        config=AppConfig(), automatic_recording=Event(), test_state="idle",
+        recording_revision=0, recording_started_revision=0, latest_preview=None,
+        _require_test_ready=lambda: None, cancel_test=lambda: None, refresh_corrections=lambda: None,
+    )
+    root = tk.Tk()
+    controller = CalibrationController(runtime, FailureRecordingStore(tmp_path / "recordings"))
+    monkeypatch.setattr(settings_ui, "desktop_work_area", lambda root: (0, 0, 1200, 900))
+    confirmations = []
+    monkeypatch.setattr(review_ui.messagebox, "askokcancel", lambda *args, **kwargs: confirmations.append(args[0]) or True)
+    monkeypatch.setattr(review_ui.messagebox, "askyesnocancel", lambda *args, **kwargs: pytest.fail("Resume must not ask Start/Yes/No"))
+    try:
+        view = settings_ui.SettingsView(root, runtime.config, tmp_path / "config.toml", force_dry_run=True)
+        panel = review_ui.CalibrationWindow(root, controller, parent=view.speech_bodies["calibration"])
+        root.update()
+        original_size = (root.winfo_width(), root.winfo_height())
+        original_minimum = root.minsize()
+        view.select("calibration")
+        panel.open()
+        root.update()
+        assert (root.winfo_width(), root.winfo_height()) == original_size
+        assert root.minsize() == original_minimum
+        assert panel.resume_button.instate(["disabled"])
+        panel.start_button.invoke()
+        assert controller.state == "countdown"
+        controller.state = "recording"
+        panel.update()
+        root.update()
+        assert panel.cue.get() == "RECORDING - read aloud, then pause"
+        assert panel.cue_label.winfo_rooty() < panel.prompt_label.winfo_rooty()
+        assert not panel.actions.winfo_ismapped()
+        assert panel.stop_button.winfo_ismapped()
+        panel.stop_button.invoke()
+        assert controller.state == "idle" and panel.resume_button.instate(["!disabled"])
+        panel.resume_button.invoke()
+        assert controller.state == "countdown" and confirmations == ["Start new calibration?"]
+        reference = "ask Larry Laffer about the theater tickets"
+        transcript = "Ask Larry Lafer about the theater tickets."
+        controller.history = [{"round": 1}]
+        controller.seen = set(GAME_PROMPTS[controller.game])
+        controller.failures = [{"source": reference, "focus": ["laffer"], "round": 1}]
+        controller.evidence = [{
+            "key": "a" * 32, "reference": reference, "transcript": transcript, "source": reference,
+            "round": 1, "eligible": True, "errors": alignment(reference, transcript, command_words),
+        }]
+        controller._prepare_round()
+        panel.update()
+        root.update()
+        assert panel.visible_page is panel.analysis_page
+        assert not panel.analysis_output.winfo_ismapped()
+        assert panel.analysis_page.values[1].get() == "11"
+        panel.analysis_page.details_button.invoke()
+        root.update()
+        assert panel.analysis_output.winfo_ismapped()
+        assert panel.reference.get() == ""
+        text = panel.analysis_output.get("1.0", "end")
+        assert "laffer -> lafer" in text and "11 new words" in text
+        assert "may not be an audible pronunciation error" in text
+        assert panel.continue_button.instate(["!disabled"])
+        from dosbox_voice.recording_audit import RecordingAudit
+        controller.audit_report = RecordingAudit(
+            controller.profile, (), "No additional collection recommended.", "none", [], [],
+            {"usable": 1, "exact": 1, "contexts": 1},
+        )
+        panel.update()
+        root.update()
+        assert panel.visible_page is panel.audit_page
+        assert panel.round_button.winfo_ismapped()
+        panel.round_button.invoke()
+        root.update()
+        assert panel.visible_page is panel.analysis_page
+        assert panel.continue_button.winfo_ismapped() and panel.train_button.winfo_ismapped()
+        assert controller.state == "between"
+        assert (root.winfo_width(), root.winfo_height()) == original_size
+        for widget in panel.window.winfo_children():
+            assert widget.winfo_y() + widget.winfo_height() <= panel.window.winfo_height()
+        panel.continue_button.invoke()
+        assert controller.state == "countdown"
+        assert panel.visible_page is panel.recognition_page
+        panel.stop_button.invoke()
+        before = (controller.round, controller.index, controller.history.copy())
+        failures = []
+        monkeypatch.setattr(controller, "saved_session", lambda *args: None)
+        monkeypatch.setattr(review_ui.messagebox, "showerror", lambda *args, **kwargs: failures.append(args[1]))
+        panel.resume_button.invoke()
+        assert failures and "No saved calibration" in failures[0]
+        assert not controller.active and (controller.round, controller.index, controller.history) == before
+    finally:
+        controller.cancel()
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_training_capture_worker_ownership_and_cancel_restore(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    import numpy as np
+    from dosbox_voice.app import SpeechPreview
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording
+    from dosbox_voice.review_ui import CalibrationWindow
+    from dosbox_voice import training_ui, settings_ui
+
+    monkeypatch.setattr(training_ui.messagebox, "askokcancel", lambda *args, **kwargs: True)
+    runtime, collection = training_collection(tmp_path, monkeypatch)
+    profile = runtime.config.transcription
+    root = tk.Tk()
+    worker = SimpleNamespace(returncode=None, poll=lambda: worker.returncode)
+    stopped = []
+
+    def terminate():
+        stopped.append("owned worker")
+        worker.returncode = 1
+
+    worker.terminate = terminate
+    worker.wait = lambda timeout: worker.returncode
+    monkeypatch.setattr(training_ui.subprocess, "Popen", lambda *args, **kwargs: worker)
+    try:
+        root.tk.call("tk", "scaling", 1.8)
+        monkeypatch.setattr(settings_ui, "desktop_work_area", lambda root: (0, 0, 800, 600))
+        view = settings_ui.SettingsView(root, runtime.config, tmp_path / "config.toml", force_dry_run=True)
+        main = CalibrationWindow(root, collection, parent=view.speech_bodies["calibration"], activate=lambda _: None)
+        view.select("calibration")
+        main.open()
+        root.update()
+        size = (root.winfo_width(), root.winfo_height())
+        seen = collection.seen.copy()
+        main.train_button.invoke()
+        flow = collection.training
+        root.update()
+        assert flow.dialog is None and flow.window.master is main.window
+        assert not any(isinstance(widget, tk.Toplevel) for widget in root.winfo_children())
+        assert (root.winfo_width(), root.winfo_height()) == size
+        assert flow.window.winfo_viewable()
+        assert collection.training is flow and collection.state == "training"
+        assert runtime.automatic_recording.is_set()
+        assert not runtime.benchmark_active
+        assert collection.seen == seen and flow.process is None
+        assert "actual audio/decoder weight updates" in flow.plan.get("1.0", "end")
+        assert flow.visible_page is flow.plan_page
+        assert not flow.plan.winfo_ismapped()
+        assert flow.plan_page.title.get() == "Record an independent check"
+        assert all(widget.winfo_class() != "TNotebook" for widget in flow.window.winfo_children())
+        assert flow.train_button.instate(["disabled"])
+        flow.record_button.invoke()
+        assert flow.final.active and collection.seen != seen
+        flow.record_button.invoke()
+        assert not flow.final.active and "Resume evaluation" == flow.record_button.cget("text")
+        flow.record_button.invoke()
+        root.update()
+        assert flow.visible_page is flow.capture_page
+        assert not flow.capture_form.winfo_ismapped()
+        for widget in flow.window.winfo_children():
+            assert widget.winfo_y() + widget.winfo_height() <= flow.window.winfo_height()
+        for widget in flow.capture_page.winfo_children():
+            assert widget.winfo_y() + widget.winfo_height() <= flow.capture_page.winfo_height()
+        for index in range(8):
+            prompt = flow.final.prompt
+            samples = np.sin(np.arange(8000, dtype=np.float32) * (0.05 + index * 0.001)) * 0.2
+            runtime.last_recording = FailureRecording(AudioClip(samples, 16000, 0.5), prompt, profile)
+            runtime.latest_preview = SpeechPreview(prompt, None, (), 0.5, 0.1, prompt)
+            runtime.recording_revision += 1
+            runtime.test_state = "result"
+            flow.final.state = "transcribing"
+            collection.poll()
+        assert flow.final.completed
+        assert len(collection.evidence) == 28  # Final evidence never enters practice analysis.
+        assert "ready to start actual weight updates" in flow.step.get()
+        assert flow.visible_page is flow.plan_page
+        assert flow.plan_page.title.get() == "Ready for actual weight updates"
+        assert flow.train_button.instate(["!disabled"]) and flow.process is None
+        flow.train()
+        assert runtime.benchmark_active and not runtime.preview_mode.is_set()
+        flow.poll()
+        assert flow.process is worker
+        flow.close()
+        assert stopped == ["owned worker"]
+        assert not runtime.benchmark_active and runtime.preview_mode.is_set()
+        assert not runtime.automatic_recording.is_set()
+        assert collection.training is None and collection.state == "between"
+        root.update()
+        assert main.surface.winfo_ismapped() and runtime.config.transcription.rumble_adapter == ""
+        collection.next_round()
+        assert collection.active and collection.state == "countdown"
+    finally:
+        collection.cancel()
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_inline_training_explains_insufficient_data_and_returns_to_collection(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    from tkinter import ttk
+    from dosbox_voice.training_ui import TrainingWindow
+    from dosbox_voice.failure_recordings import FailureRecordingError
+
+    runtime, collection = training_collection(tmp_path, monkeypatch, clips=0)
+    root = tk.Tk()
+    try:
+        root.geometry("540x376")
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
+        parent = ttk.Frame(root)
+        parent.grid(row=0, column=0, sticky="nsew")
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(4, weight=1)
+        original = ttk.Label(parent, text="Collection")
+        original.grid(row=0, column=0)
+        seen = collection.seen.copy()
+        flow = TrainingWindow(root, collection, lambda _: pytest.fail("No candidate exists"), parent=parent)
+        root.update()
+        assert flow.dialog is None and flow.final is None
+        assert "Fine-tuning is not ready" in flow.plan.get("1.0", "end")
+        assert "NEVER used to train weights" in flow.plan.get("1.0", "end")
+        assert flow.record_button.instate(["disabled"])
+        assert flow.train_button.instate(["disabled"]) and flow.process is None
+        assert flow.visible_page is flow.plan_page and not flow.capture_page.winfo_ismapped()
+        assert not flow.plan.winfo_ismapped()
+        assert flow.plan_page.title.get() == "Fine-tuning is not ready"
+        flow.plan_page.details_button.invoke()
+        root.update()
+        assert flow.plan.winfo_ismapped() and flow.plan.winfo_height() >= 60
+        assert collection.seen == seen and runtime.config.transcription.rumble_adapter == ""
+        flow.close()
+        root.update()
+        assert original.winfo_ismapped() and collection.training is None
+        assert collection.state == "between" and collection.seen == seen
+        collection.active = True
+        monkeypatch.setattr(collection.store, "save_calibration_session",
+                            lambda *args: (_ for _ in ()).throw(FailureRecordingError("disk full")))
+        with pytest.raises(FailureRecordingError, match="disk full"):
+            TrainingWindow(root, collection, lambda _: None, parent=parent)
+        root.update()
+        assert original.winfo_ismapped() and collection.training is None
+        assert not collection.active and not runtime.automatic_recording.is_set()
+    finally:
+        collection.cancel()
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+@pytest.mark.parametrize("result", ["rejected", "validated"])
+def test_inline_training_requires_explicit_updates_and_optional_passing_activation(tmp_path, monkeypatch, request, result):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    from tkinter import ttk
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording
+    from dosbox_voice import training_ui
+    from dosbox_voice.rumble_training import TrainingError, atomic_json
+
+    runtime, collection = training_collection(tmp_path, monkeypatch)
+    root = tk.Tk()
+    activated, consent = [], []
+    worker = SimpleNamespace(returncode=None, poll=lambda: worker.returncode)
+    monkeypatch.setattr(training_ui.subprocess, "Popen", lambda *args, **kwargs: worker)
+    monkeypatch.setattr(training_ui.messagebox, "askokcancel", lambda title, *args, **kwargs: consent.append(title) or True)
+    try:
+        parent = ttk.Frame(root)
+        parent.pack(fill="both", expand=True)
+        flow = training_ui.TrainingWindow(root, collection, activated.append, parent=parent)
+        for index, prompt in enumerate(flow.final.reserved):
+            samples = np.sin(np.arange(8000, dtype=np.float32) * (0.05 + index * 0.001)) * 0.2
+            key = flow.final.store.save(
+                FailureRecording(AudioClip(samples, 16000, 0.5), prompt["text"], runtime.config.transcription),
+                prompt["text"],
+            )
+            flow.final.evidence.append({"key": key})
+        flow.final.completed, flow.final.state = True, "done"
+        flow.refresh()
+        assert flow.process is None and not runtime.benchmark_active and activated == []
+        flow.train_button.invoke()
+        assert consent == ["Start actual Rumble fine-tuning?"]
+        assert runtime.benchmark_active and "STEP 3" in flow.step.get()
+        flow.poll()
+        assert flow.process is worker and activated == []
+        atomic_json(flow.run / "status.json", {"state": result, "message": f"Candidate {result}; current model unchanged."})
+        worker.returncode = 0
+        flow.poll()
+        assert not runtime.benchmark_active and activated == []
+        assert runtime.config.transcription.rumble_adapter == ""
+        if result == "rejected":
+            assert flow.activate_button.instate(["disabled"])
+            with pytest.raises(TrainingError, match="did not pass"):
+                flow.use_candidate()
+            flow.close()
+        else:
+            assert flow.activate_button.instate(["!disabled"])
+            flow.activate_button.invoke()
+            assert activated == [flow.id]
+            assert consent[-1] == "Activate trained Rumble?"
+        assert collection.training is None and len(collection.evidence) == 28
+    finally:
+        collection.cancel()
         root.destroy()
 
 
@@ -143,7 +1084,7 @@ def test_alternative_speech_selection_saves_and_restores_whisper_options(
         assert values == asdict(expected)
         for key in asdict(whisper):
             disabled = key in ("device", "compute_type", "language", "beam_size", "vad_filter") or (
-                key == "context" and model != "rumble"
+                key in ("context", "rumble_adapter") and model != "rumble"
             )
             assert view.controls[("transcription", key)].instate(["disabled"]) is disabled
         text, config = build_settings_text(original, {"transcription": values}, "")
@@ -153,7 +1094,7 @@ def test_alternative_speech_selection_saves_and_restores_whisper_options(
         for key, value in asdict(whisper).items():
             actual = view.get_value("transcription", key)
             assert actual == (str(value) if isinstance(value, int) and not isinstance(value, bool) else value)
-            assert view.controls[("transcription", key)].instate(["disabled"]) is (key == "context")
+            assert view.controls[("transcription", key)].instate(["disabled"]) is (key in ("context", "rumble_adapter"))
     finally:
         root.destroy()
 
@@ -431,9 +1372,9 @@ def test_real_tray_and_settings_window(tmp_path: Path, monkeypatch, request) -> 
                 view, controller = views[0], controllers[0]
                 assert controller.preview_mode.is_set()
                 assert controller.status == "Ready"
-                panel = view.speech_pages["calibration"]
+                panel = view.speech_bodies["calibration"]
                 buttons = [child for frame in panel.winfo_children() for child in frame.winfo_children() if isinstance(child, ttk.Button)]
-                next(button for button in buttons if button.cget("text") == "Start").invoke()
+                next(button for button in buttons if button.cget("text") == "New recordings").invoke()
                 assert controller.automatic_recording.is_set()
                 root.withdraw()
                 root.after(200, restore_interrupted_calibration)
@@ -457,9 +1398,9 @@ def test_real_tray_and_settings_window(tmp_path: Path, monkeypatch, request) -> 
                 assert controller.preview_mode.is_set()
                 assert not controller.automatic_recording.is_set()
                 monkeypatch.setattr(messagebox, "askyesnocancel", lambda *args, **kwargs: True)
-                panel = view.speech_pages["calibration"]
+                panel = view.speech_bodies["calibration"]
                 buttons = [child for frame in panel.winfo_children() for child in frame.winfo_children() if isinstance(child, ttk.Button)]
-                next(button for button in buttons if button.cget("text") == "Start").invoke()
+                next(button for button in buttons if button.cget("text") == "Resume recordings").invoke()
                 assert controller.automatic_recording.is_set()
                 view.speech_notebook.select(view.speech_pages["model"])
                 root.after(200, check_model_tab)
@@ -469,9 +1410,10 @@ def test_real_tray_and_settings_window(tmp_path: Path, monkeypatch, request) -> 
 
         def check_model_tab():
             try:
+                root.update_idletasks()
                 assert not controllers[0].preview_mode.is_set()
                 assert not controllers[0].automatic_recording.is_set()
-                assert views[0].footer.winfo_ismapped()
+                assert views[0].footer.winfo_ismapped(), (views[0].speech_tab, views[0].footer.grid_info(), root.geometry())
                 views[0].select("benchmark")
                 root.after(200, start_benchmark)
             except BaseException as exc:
@@ -698,6 +1640,7 @@ def test_compact_benchmark_toolbar(tmp_path, request, monkeypatch):
         )
         view.benchmark.update(state, startup_ready=True)
         root.update()
+        wait_for_model_availability(root, view.benchmark)
         toolbar = view.benchmark.recording_toolbar
         assert len({group.winfo_y() for group in toolbar.groups}) == 1
         assert toolbar.frame.winfo_height() < 70
@@ -778,6 +1721,8 @@ def test_compact_benchmark_toolbar(tmp_path, request, monkeypatch):
         state.busy = False
         state.state = "ready"
         benchmark.update(state, startup_ready=True)
+        wait_for_model_availability(root, benchmark)
+        benchmark.update(state, startup_ready=True)
         root.update()
         assert not benchmark.prepare_button.winfo_manager()
         assert benchmark.buttons["compare"].instate(["!disabled"])
@@ -794,6 +1739,7 @@ def test_compact_benchmark_toolbar(tmp_path, request, monkeypatch):
         state.state = "ready"
         monkeypatch.setattr(benchmark_ui, "readiness", original_readiness)
         benchmark.refresh()
+        wait_for_model_availability(root, benchmark)
         for key, variable in benchmark.selected.items():
             variable.set(key in chosen)
         state.corpus.complete = False
