@@ -51,6 +51,10 @@ def open_console(stack: ExitStack) -> tuple[TextIO, TextIO]:
 
 def run_desktop(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["--speech-worker"]:
+        from dosbox_voice.speech_worker import run_worker
+
+        return run_worker(int(args[1]))
     if args[:1] == ["--gpu-worker"]:
         from dosbox_voice.gpu_worker import run_worker
 

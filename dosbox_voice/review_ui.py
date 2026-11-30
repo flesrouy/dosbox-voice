@@ -134,11 +134,12 @@ class CorrectionReference:
 class MissConfirmationWindow:
     def __init__(
         self, root: tk.Tk, store: FailureRecordingStore, key: str, on_close: Callable[[], None],
-        *, spoken_punctuation: bool = False,
+        *, spoken_punctuation: bool = False, on_saved: Callable[[], None] = lambda: None,
     ) -> None:
         from dosbox_voice.guided_ui import configure_guided_styles
         configure_guided_styles(root)
         self.store, self.key, self.on_close = store, key, on_close
+        self.on_saved = on_saved
         self.recording = store.load(key)
         self.presentation = CorrectionReference(self.recording.transcript, spoken_punctuation=spoken_punctuation)
         self.show_words = tk.BooleanVar(value=self.presentation.show_words)
@@ -170,7 +171,9 @@ class MissConfirmationWindow:
         ttk.Button(buttons, text="Listen", style="Guide.Secondary.TButton", command=lambda: review_action(self.window, self.listen)).grid(row=0, column=0)
         ttk.Button(buttons, text="Save correction", style="Guide.Primary.TButton", command=lambda: review_action(self.window, self.save)).grid(row=0, column=1, padx=8)
         ttk.Button(buttons, text="Review later", style="Guide.Secondary.TButton", command=lambda: review_action(self.window, self.close)).grid(row=0, column=2)
-        ttk.Label(body, text="Saving confirms the words; it does not train the model.", wraplength=480).grid(row=4, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(body, text="Saving keeps your voice and confirmed words. For Rumble, the app offers local fine-tuning "
+                  "when usable data supports it; saving alone does not change model weights.",
+                  wraplength=480).grid(row=4, column=0, sticky="w", pady=(10, 0))
         if spoken_punctuation:
             ttk.Checkbutton(body, text="Show spoken words", variable=self.show_words,
                             command=self.toggle_spoken_words).grid(row=5, column=0, sticky="w", pady=(6, 0))
@@ -203,6 +206,7 @@ class MissConfirmationWindow:
     def save(self) -> None:
         reference = self.presentation.read(self.reference.get("1.0", "end-1c"))
         self.store.save(self.store.load(self.key), reference)
+        self.on_saved()
         self.close()
 
     def toggle_spoken_words(self) -> None:
@@ -234,8 +238,13 @@ class MissConfirmationWindow:
 
 
 class FailureReviewWindow:
-    def __init__(self, root: tk.Tk, runtime: Any, store: FailureRecordingStore) -> None:
+    def __init__(
+        self, root: tk.Tk, runtime: Any, store: FailureRecordingStore, *,
+        on_saved: Callable[[], None] = lambda: None,
+        on_train: Callable[[], None] | None = None,
+    ) -> None:
         self.runtime, self.store = runtime, store
+        self.on_saved, self.on_train = on_saved, on_train
         self.spoken_punctuation = runtime.config.injection.spoken_punctuation
         self.presentation = CorrectionReference("", spoken_punctuation=self.spoken_punctuation)
         self.show_words = tk.BooleanVar(value=self.presentation.show_words)
@@ -299,10 +308,18 @@ class FailureReviewWindow:
             button = self.toolbar.buttons[icon]
             button.configure(command=lambda callback=action: review_action(self.window, callback))
             self.buttons[key] = button
+        self.train_button = ttk.Button(
+            self.window, text="Fine-tune from my corrections", style="Guide.Primary.TButton",
+            command=lambda: review_action(self.window, self.train),
+        )
+        if on_train is not None:
+            self.train_button.grid(row=6, column=0, sticky="w", padx=12, pady=(0, 8))
+        if runtime.config.transcription.model != "rumble":
+            self.train_button.state(["disabled"])
         ttk.Label(
-            self.window, text="WER: lower is better. Change hints in Speech model, save, then replay. "
-            "Raw scores exclude corrections; expected text is scoring only, never a model prompt. "
-            "Saving/replaying clips alone does not update weights. Prepare fine-tuning in Calibration to train Rumble.",
+            self.window, text="WER: lower is better; raw scores exclude text corrections. "
+            "Saved audio and confirmed words feed automatic Rumble learning when enabled, "
+            "after DOSBox and settings close.",
             wraplength=850, padding=(12, 4), font=("Segoe UI", 9),
         ).grid(row=5, column=0, sticky="ew")
 
@@ -386,6 +403,15 @@ class FailureReviewWindow:
         self.details.insert("1.0", text)
         self.details.configure(state="disabled")
 
+    def train(self) -> None:
+        if self.runtime.config.transcription.model != "rumble":
+            raise PreviewError("Local voice fine-tuning is available for Rumble only.")
+        if self.runtime.test_state in ("recording", "transcribing", "countdown", "sending"):
+            raise PreviewError("Finish the current recording or replay before preparing fine-tuning.")
+        if self.on_train is None:
+            raise PreviewError("Open recording review through the app to prepare fine-tuning.")
+        self.on_train()
+
     def save(self) -> None:
         if self.current is None:
             raise PreviewError("Choose a captured or saved recording first.")
@@ -394,7 +420,12 @@ class FailureReviewWindow:
         self.refresh()
         self.table.selection_set(key)
         self.select()
-        self.status.set("Correction saved locally. Original WAV is unchanged when editing its reference.")
+        self.on_saved()
+        self.status.set(
+            "Voice and correction saved for local fine-tuning. Training readiness is checked in the background; no weights changed."
+            if self.runtime.config.transcription.model == "rumble" else
+            "Voice and correction saved locally. Local weight training is available for Rumble only; no weights changed."
+        )
 
     def toggle_spoken_words(self) -> None:
         text = review_action(self.window, lambda: self.presentation.change_mode(
@@ -457,6 +488,9 @@ class FailureReviewWindow:
         busy = self.runtime.test_state in ("recording", "transcribing", "countdown", "sending")
         for key in ("listen", "save", "replay", "all", "delete"):
             self.buttons[key].state(["disabled"] if busy else ["!disabled"])
+        self.train_button.state(
+            ["disabled"] if busy or self.runtime.config.transcription.model != "rumble" else ["!disabled"],
+        )
 
     def close(self) -> None:
         self.runtime.cancel_test()
@@ -733,7 +767,7 @@ class CalibrationWindow:
         if self.activate is None:
             raise PreviewError("Training activation is available through the app's Calibration tab.")
         self.stop_playback()
-        TrainingWindow(self.window.winfo_toplevel(), self.controller, self.activate, parent=self.window)
+        TrainingWindow(self.window.winfo_toplevel(), self.controller, self.activate, parent=self.window, use_saved_evaluation=True)
 
     def update(self) -> None:
         controller = self.controller
@@ -898,7 +932,7 @@ class CalibrationWindow:
                     (str(self._saved_count) if self._saved_count is not None else "-", "Stored clips"),
                     ("Local", "Analysis"), ("Off", "Microphone"),
                 ))
-                self.audit_page.note.set("No new recordings or weight updates start automatically.")
+                self.audit_page.note.set("This audit starts no recording or training. Automatic voice learning waits until DOSBox and settings are closed.")
             audit_visible = (
                 controller.auditing
                 or not self.round_view and (report is not None or bool(controller.audit_error))

@@ -85,17 +85,15 @@ class HotkeyConfig:
     flag_miss: str = "f8"
 
 
+DOSBOX_EXECUTABLES = (
+    "dosbox.exe", "dosbox-x.exe", "dosbox-x-sdl2.exe",
+    "dosbox-x-sdl1.exe", "dosbox-staging.exe", "dosbox_staging.exe",
+)
+
+
 @dataclass(frozen=True)
 class TargetConfig:
-    allowed_executables: tuple[str, ...] = (
-        "dosbox.exe",
-        "dosbox-x.exe",
-        "dosbox-x-sdl2.exe",
-        "dosbox-x-sdl1.exe",
-        "dosbox-staging.exe",
-        "dosbox_staging.exe",
-        "notepad.exe",
-    )
+    allowed_executables: tuple[str, ...] = (*DOSBOX_EXECUTABLES, "notepad.exe")
 
 
 @dataclass(frozen=True)
@@ -108,6 +106,11 @@ class InjectionConfig:
 
 
 @dataclass(frozen=True)
+class LearningConfig:
+    automatic_fine_tuning: bool = True
+
+
+@dataclass(frozen=True)
 class AppConfig:
     audio: AudioConfig = field(default_factory=AudioConfig)
     transcription: TranscriptionConfig = field(default_factory=TranscriptionConfig)
@@ -115,6 +118,7 @@ class AppConfig:
     target: TargetConfig = field(default_factory=TargetConfig)
     injection: InjectionConfig = field(default_factory=InjectionConfig)
     phrases: dict[str, str] = field(default_factory=dict)
+    learning: LearningConfig = field(default_factory=LearningConfig)
 
 
 @dataclass(frozen=True)
@@ -126,6 +130,9 @@ class LoadedConfig:
 
 DEFAULT_CONFIG_TEXT = """# DOSBox Voice configuration
 # Run --prepare-model during setup before starting the live app.
+
+[learning]
+automatic_fine_tuning = true
 
 [hotkey]
 combination = "f1"
@@ -227,6 +234,7 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
     target = _section(raw, "target")
     injection = _section(raw, "injection")
     phrases = _section(raw, "phrases")
+    learning = _section(raw, "learning")
 
     sample_rate = _integer(audio, "sample_rate", 16_000, minimum=8_000)
     minimum_seconds = _number(audio, "minimum_seconds", 0.15, minimum=0.0)
@@ -305,6 +313,7 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
         target=TargetConfig(allowed),
         injection=InjectionConfig(press_enter, delay, dry_run, spoken_punctuation, keep_final_period),
         phrases=phrase_map,
+        learning=LearningConfig(_boolean(learning, "automatic_fine_tuning", True)),
     )
 
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from threading import Event
@@ -40,6 +40,64 @@ class RecordingAudit:
     tempo_summary: dict[str, Any] = field(default_factory=dict)
 
 
+class CorrectionTrainingMonitor:
+    """Offer audited training readiness without pausing gameplay or loading a model."""
+
+    def __init__(self, store: FailureRecordingStore, *, repeat: bool = False) -> None:
+        self.store = store
+        self.repeat = repeat
+        self._last_report: tuple[TranscriptionConfig, Snapshot] | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._future: Future[RecordingAudit] | None = None
+        self._pending: TranscriptionConfig | None = None
+        self._stop = Event()
+        self._offered: set[TranscriptionConfig] = set()
+
+    def request(self, profile: TranscriptionConfig, *, force: bool = False) -> None:
+        if force:
+            self._last_report = None
+        if profile.model == "rumble" and (self.repeat or profile not in self._offered):
+            self._pending = profile
+            self._stop.set()
+
+    def poll(self, profile: TranscriptionConfig) -> RecordingAudit | None:
+        if self._future is not None and self._future.done():
+            future, self._future = self._future, None
+            try:
+                report = future.result()
+            except CancelledError:
+                pass
+            else:
+                if (
+                    self._pending is None and report.profile == profile
+                    and (self.repeat or profile not in self._offered) and report.recommendation == "tuning"
+                    and self._last_report != (profile, report.snapshot)
+                    and snapshot(self.store) == report.snapshot
+                ):
+                    self._offered.add(profile)
+                    self._last_report = (profile, report.snapshot)
+                    return report
+        if self._future is None and self._pending is not None:
+            pending, self._pending = self._pending, None
+            if pending == profile:
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="correction-readiness")
+                self._stop = Event()
+                self._future = self._executor.submit(
+                    audit_recordings, self.store, profile, seen=set(), lineage=[], stop=self._stop,
+                    reserve_evaluation=self.repeat,
+                )
+        return None
+
+    def close(self) -> None:
+        self._pending = None
+        self._stop.set()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
+        self._future = None
+
+
 def raw_profile(profile: TranscriptionConfig) -> dict[str, Any]:
     result = asdict(profile)
     result.pop("use_corrections")
@@ -76,6 +134,7 @@ def validate_audit(store: FailureRecordingStore, report: RecordingAudit, profile
 def audit_recordings(
     store: FailureRecordingStore, profile: TranscriptionConfig, *,
     seen: set[str], lineage: list[dict[str, Any]], stop: Event, tempo: bool = False,
+    reserve_evaluation: bool = False,
 ) -> RecordingAudit:
     from dosbox_voice.calibration import GAME_PROMPTS, command_words
     from dosbox_voice.rumble_training import TrainingError, split_collection
@@ -229,7 +288,7 @@ def audit_recordings(
     training_problem = ""
     if profile.model == "rumble" and evidence:
         try:
-            dataset = split_collection(store, evidence, check_cancel=check_cancel)
+            dataset = split_collection(store, evidence, check_cancel=check_cancel, reserve_evaluation=reserve_evaluation)
             training, development = len(dataset["train"]), len(dataset["development"])
             tempo_training = sum(row.get("tempo_condition") in ("faster", "varied") for row in dataset["train"])
         except TrainingError as exc:
@@ -325,7 +384,7 @@ def audit_recordings(
     lines.append("These counts assess data only; runtime/model readiness is checked in fine-tuning preparation.")
     if tempo_summary:
         lines.append(f"{tempo_training} faster/varied clips are actually selected for weight training, not just development.")
-    lines.append("Any tuning still requires explicit confirmation, fresh independent evaluation, and optional passing activation.")
+    lines.append("Automatic voice learning uses held-out saved audio and applies only passing improvements when enabled. Manual training remains optional.")
     if prompts:
         lines.extend(("", f"PROPOSED DIAGNOSTIC ROUND - {len(prompts)} prompts, no baseline restart",
                       "Follow the displayed pace cue; do not strain or exaggerate speech. Successful clips are retained too."

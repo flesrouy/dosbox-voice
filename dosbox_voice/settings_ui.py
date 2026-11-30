@@ -27,7 +27,7 @@ PAGES = {
 FIELD_COPY = {
     ("hotkey", "combination"): ("Recording shortcut", "Use a key such as f1, or a combination such as ctrl+alt+space."),
     ("hotkey", "suppress"): ("Keep the shortcut out of the game", "Block the shortcut's normal key event. Supports a single key only."),
-    ("hotkey", "flag_miss"): ("Flag last utterance as a miss", "Press f8 after a miss to save its audio for review. Use a different single key, or leave blank to disable. No training starts."),
+    ("hotkey", "flag_miss"): ("Flag last utterance as a miss", "Press f8 after a miss to save its audio for review. Confirm what you said to make it eligible for automatic local Rumble learning. Use a different single key, or leave blank to disable flagging."),
     ("audio", "device"): ("Input device", "Leave blank for the Windows default. Otherwise enter a device name or number. Pre-recording uses the WASAPI default when blank; an explicit device must be a WASAPI input."),
     ("audio", "sample_rate"): ("Sample rate (Hz)", "16,000 Hz is recommended for speech recognition."),
     ("audio", "minimum_seconds"): ("Minimum recording (seconds)", "Clips shorter than this are discarded. Default: 0.15."),
@@ -42,6 +42,7 @@ FIELD_COPY = {
     ("transcription", "context"): ("Vocabulary hints", "Rumble only: game-specific names and words, not complete expected answers. Optional; at most 1000 characters."),
     ("transcription", "use_corrections"): ("Use learned command corrections", "Optional for every model. Exact learned misrecognitions are rewritten; free-form dictation can be affected. Ambiguous corrections are skipped. This does not train model weights."),
     ("transcription", "rumble_adapter"): ("Trained Rumble version", "Validated local LoRA identifier from Calibration. Blank restores original Rumble. Changing versions isolates calibration/corrections; save to restart."),
+    ("learning", "automatic_fine_tuning"): ("Learn my voice automatically", "Rumble: saved audio and confirmed corrections automatically train a local adapter when enough independent data exists and DOSBox is closed. Passing improvements are applied automatically. No extra recordings or downloads. Disable for manual training only."),
     ("target", "allowed_executables"): ("Allowed executable filenames", "One executable filename per line. Exact filenames only; no wildcards or partial matches."),
     ("injection", "press_enter"): ("Submit after typing", "Append Enter (newline/submit) unless the command already ends with Enter. Disable for no automatic newline; explicit Enter in phrase shortcuts still runs."),
     ("injection", "keep_final_period"): ("Keep final period", "Keep a single final period from speech recognition in free-form typing. Disable to omit it. Other punctuation, ellipses and explicit phrase shortcuts are unchanged. Save to apply."),
@@ -169,7 +170,7 @@ class SettingsView:
                 for key, label, title_text, subtitle_text in (
                     ("model", "Model", "Local speech recognition", "Balance accuracy and speed. Audio stays on this device."),
                     ("test", "Test", "Test your speech", "Preview recognition and keystrokes before sending."),
-                    ("calibration", "Calibration", "Calibrate your speech", "Local analysis. No automatic recording or training."),
+                    ("calibration", "Calibration", "Calibrate your speech", "Analyze saved speech. Voice learning runs while idle."),
                 ):
                     tab = ttk.Frame(self.speech_notebook, style="Page.TFrame")
                     self.speech_notebook.add(tab, text=label)
@@ -205,8 +206,9 @@ class SettingsView:
             for row, field in enumerate(fields(section_config)):
                 self._field(card, section, field.name, getattr(section_config, field.name), row)
             if section == "transcription":
+                self._field(card, "learning", "automatic_fine_tuning", config.learning.automatic_fine_tuning, len(fields(section_config)))
                 preparation = ttk.Frame(card, style="Card.TFrame", padding=(20, 16))
-                preparation.grid(row=len(fields(section_config)), column=0, sticky="ew")
+                preparation.grid(row=len(fields(section_config)) + 1, column=0, sticky="ew")
                 ttk.Label(preparation, text="Model setup", style="Field.TLabel").pack(anchor="w")
                 preparation_help = ttk.Label(
                     preparation,

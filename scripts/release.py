@@ -76,6 +76,9 @@ def smoke(app: Path, expected: str) -> None:
     executable = app / "DOSBox Voice.exe"
     if not executable.is_file() or not (app / "_internal").is_dir():
         raise ValueError(f"Incomplete portable application: {app}")
+    model_card = app / "_internal" / "huggingface_hub" / "templates" / "modelcard_template.md"
+    if not model_card.is_file():
+        raise ValueError(f"Missing local training model-card template: {model_card}")
     with tempfile.TemporaryDirectory(prefix="dosbox-voice-smoke-") as directory:
         state = Path(directory)
         environment = dict(

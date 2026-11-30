@@ -241,6 +241,37 @@ def test_flagging_failures_are_visible_without_typing(tmp_path, monkeypatch, blo
     assert not FailureRecordingStore().keys()
 
 
+@pytest.mark.parametrize("fail_load", [False, True])
+def test_runtime_keeps_audio_thread_initialized_until_capture_cleanup(monkeypatch, fail_load):
+    from contextlib import contextmanager
+
+    calls = []
+
+    @contextmanager
+    def audio_thread():
+        calls.append("audio-init")
+        try:
+            yield
+        finally:
+            calls.append("audio-uninit")
+
+    monkeypatch.setattr("dosbox_voice.app.audio_thread", audio_thread)
+    app = VoiceApp(
+        AppConfig(injection=InjectionConfig(dry_run=True)),
+        output=lambda _: None,
+        recorder=SimpleNamespace(cancel=lambda: calls.append("capture-close")),
+        transcriber=FakeTranscriber(calls, fail_load=fail_load),
+        hotkey=FakeHotkey(calls),
+    )
+    if fail_load:
+        with pytest.raises(TranscriptionError, match="model missing"):
+            app.run()
+    else:
+        app.run()
+    assert calls[0] == "audio-init"
+    assert calls[-3:] == ["capture-close", "close", "audio-uninit"]
+
+
 def test_model_load_and_warm_finish_before_hotkey_install() -> None:
     calls: list[str] = []
     output: list[str] = []
@@ -258,6 +289,23 @@ def test_model_load_and_warm_finish_before_hotkey_install() -> None:
     assert next(i for i, line in enumerate(output) if "Loading local model" in line) < next(
         i for i, line in enumerate(output) if "ready" in line
     )
+
+
+def test_idle_speech_worker_failure_reaches_controller_and_cleans_up_hotkey():
+    calls = []
+
+    class CrashedWorker(FakeTranscriber):
+        def check_alive(self):
+            raise TranscriptionError("speech worker exited unexpectedly")
+
+    app = VoiceApp(
+        AppConfig(injection=InjectionConfig(dry_run=True)),
+        output=lambda text: None, recorder=FakeRecorder(),
+        transcriber=CrashedWorker(calls), hotkey=FakeHotkey(calls),
+    )
+    with pytest.raises(TranscriptionError, match="worker exited unexpectedly"):
+        app.run()
+    assert calls[-2:] == ["hotkey-close", "close"]
 
 
 def test_pre_record_lifecycle_releases_microphone_when_not_armed():

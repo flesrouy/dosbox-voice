@@ -6,7 +6,7 @@ from threading import Event, Lock
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from dosbox_voice.audio import AudioClip, AudioError, AudioRecorder
+from dosbox_voice.audio import AudioClip, AudioError, AudioRecorder, audio_thread
 from dosbox_voice.configuration import AppConfig
 from dosbox_voice.foreground import ForegroundError, TargetGuard
 from dosbox_voice.hotkey import GlobalPushToTalk, HotkeyError, HotkeyEventKind
@@ -114,6 +114,10 @@ class VoiceApp:
         )
 
     def run(self) -> None:
+        with audio_thread():
+            self._run()
+
+    def _run(self) -> None:
         try:
             self._prepare_runtime()
             if self._stop_event.is_set():
@@ -134,6 +138,9 @@ class VoiceApp:
             paused = False
             automated = False
             while not self._stop_event.is_set():
+                check_alive = getattr(self._transcriber, "check_alive", None)
+                if check_alive is not None:
+                    check_alive()
                 requested_automatic = self._automatic_recording.is_set()
                 if automated != requested_automatic:
                     automated = requested_automatic
@@ -213,6 +220,10 @@ class VoiceApp:
     @property
     def buffering(self) -> bool:
         return self._config.audio.pre_record_enabled and self._recorder.buffering
+
+    @property
+    def busy(self) -> bool:
+        return self._recorder.recording or self._processing
 
     def _sync_buffering(self, enabled: bool | None = None) -> None:
         if not self._config.audio.pre_record_enabled:

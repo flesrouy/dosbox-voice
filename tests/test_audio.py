@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -7,6 +8,47 @@ import pytest
 from dosbox_voice import audio
 from dosbox_voice.audio import AudioError, AudioRecorder
 from dosbox_voice.configuration import AudioConfig
+
+
+@pytest.mark.parametrize("result", [0, 1, -2147417850])
+@pytest.mark.parametrize("capture_fails", [False, True])
+def test_audio_thread_balances_its_com_initialization(monkeypatch, result, capture_fails):
+    ole32 = SimpleNamespace(
+        CoInitializeEx=Mock(return_value=result), CoUninitialize=Mock(),
+    )
+    monkeypatch.setattr(audio, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(audio.ctypes, "WinDLL", Mock(return_value=ole32), raising=False)
+    error = RuntimeError("capture failed")
+    try:
+        with audio.audio_thread():
+            ole32.CoInitializeEx.assert_called_once_with(None, 0)
+            ole32.CoUninitialize.assert_not_called()
+            if capture_fails:
+                raise error
+    except RuntimeError as exc:
+        assert capture_fails and exc is error
+    assert ole32.CoUninitialize.call_count == (1 if result >= 0 else 0)
+
+
+def test_audio_thread_reports_com_failure_before_capture(monkeypatch):
+    ole32 = SimpleNamespace(
+        CoInitializeEx=Mock(return_value=-2147467259), CoUninitialize=Mock(),
+    )
+    monkeypatch.setattr(audio, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(audio.ctypes, "WinDLL", Mock(return_value=ole32), raising=False)
+    with pytest.raises(AudioError, match="HRESULT 0x80004005"):
+        with audio.audio_thread():
+            pytest.fail("Capture must not start after COM initialization fails")
+    ole32.CoUninitialize.assert_not_called()
+
+
+def test_audio_thread_does_not_load_windows_libraries_on_other_platforms(monkeypatch):
+    loader = Mock()
+    monkeypatch.setattr(audio, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(audio.ctypes, "WinDLL", loader, raising=False)
+    with audio.audio_thread():
+        pass
+    loader.assert_not_called()
 
 
 @pytest.fixture

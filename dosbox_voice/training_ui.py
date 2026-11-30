@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import tkinter as tk
@@ -15,7 +14,7 @@ from dosbox_voice.calibration import CalibrationController, command_words
 from dosbox_voice.calibration_analysis import FAMILIES, alignment, new_word_prompts, spelling_note
 from dosbox_voice.failure_recordings import FailureRecordingStore
 from dosbox_voice.rumble_training import (
-    TrainingError, adapter_root, atomic_json, split_collection, training_dependencies,
+    TrainingError, adapter_root, atomic_json, read_json, split_collection, training_dependencies,
 )
 
 
@@ -66,7 +65,7 @@ class TrainingWindow:
 
     def __init__(
         self, root: tk.Misc, collection: CalibrationController, activate: Callable[[str], None],
-        *, parent: tk.Misc | None = None,
+        *, parent: tk.Misc | None = None, use_saved_evaluation: bool = False,
     ) -> None:
         from dosbox_voice.review_ui import review_action, review_window, wrap_review_labels
         from dosbox_voice.guided_ui import SummaryCard, configure_guided_styles
@@ -82,34 +81,40 @@ class TrainingWindow:
         self.run = adapter_root().parent / "training-runs" / self.id
         self.request: dict[str, Any] = {}
         self.final: FinalCapture | None = None
+        self.saved_evaluation = use_saved_evaluation
         self.problem = ""
         self.reserved = False
         self.tempo_evaluation = any(item.get("tempo") for item in collection.evidence)
         try:
             training_dependencies()
-            dataset = split_collection(collection.store, collection.evidence)
-            used = set(collection.seen) | {item["text"] for item in collection.prompts}
-            used_words = {word for text in used for word in command_words(text)}
-            focused = collection.analysis.get("families", [])
-            target = new_word_prompts({"families": focused}, used_words, used, 4)
-            broad_words = used_words | {word for name in focused for word in FAMILIES[name][1]}
-            broad = new_word_prompts({"families": [name for name in FAMILIES if name not in focused]}, broad_words, used, 4)
-            if len(target + broad) != 8:
-                raise TrainingError("Not enough unused words remain for an independent evaluation. Return to recordings; this run cannot train without eight new evaluation clips.")
+            dataset = split_collection(collection.store, collection.evidence, reserve_evaluation=use_saved_evaluation)
+            target, broad = [], []
+            if not use_saved_evaluation:
+                used = set(collection.seen) | {item["text"] for item in collection.prompts}
+                used_words = {word for text in used for word in command_words(text)}
+                focused = collection.analysis.get("families", [])
+                target = new_word_prompts({"families": focused}, used_words, used, 4)
+                broad_words = used_words | {word for name in focused for word in FAMILIES[name][1]}
+                broad = new_word_prompts({"families": [name for name in FAMILIES if name not in focused]}, broad_words, used, 4)
+                if len(target + broad) != 8:
+                    raise TrainingError("Not enough unused words remain for an independent evaluation.")
             if self.tempo_evaluation:
                 for index, prompt in enumerate(target + broad):
                     prompt["tempo_run"] = self.id
                     prompt["tempo_condition"] = ("faster", "varied")[index % 2] if index < 4 else "natural"
             self.request = {"schema": 1, "id": self.id, "parent": collection.profile.rumble_adapter, "dataset": dataset}
+            if use_saved_evaluation:
+                self.request["saved_evaluation"] = True
             if self.tempo_evaluation:
                 self.request["tempo_evaluation"] = True
             atomic_json(self.run / "review.json", {
                 **self.request, "final_prompts": target + broad,
                 "collection_profile": asdict(collection.profile),
             })
-            self.final = FinalCapture(
-                collection.runtime, FailureRecordingStore(self.run / "final-recordings"), target + broad, collection.game,
-            )
+            if not use_saved_evaluation:
+                self.final = FinalCapture(
+                    collection.runtime, FailureRecordingStore(self.run / "final-recordings"), target + broad, collection.game,
+                )
         except TrainingError as exc:
             self.problem = f"Fine-tuning is not ready: {exc}"
         self.process: subprocess.Popen[Any] | None = None
@@ -132,7 +137,10 @@ class TrainingWindow:
         assert self.window is not None
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(2, weight=1, minsize=96)
-        self.message = tk.StringVar(value=self.problem or "Ready to record eight evaluation clips; no weights have changed.")
+        self.message = tk.StringVar(value=self.problem or (
+            "Saved recordings are ready. No new recording is needed; no weights have changed."
+            if use_saved_evaluation else "Ready to record eight evaluation clips; no weights have changed."
+        ))
         self.step = tk.StringVar(value="STEP 2 OF 4 - prepare independent evaluation")
         version = collection.profile.rumble_adapter[:8] or "original Rumble"
         ttk.Label(self.window, text=f"Rumble fine-tuning | Active: {version}", font=("Segoe UI", 10, "bold"), padding=(12, 2)).grid(row=0, column=0, sticky="ew")
@@ -147,7 +155,7 @@ class TrainingWindow:
         self.visible_page: ttk.Frame | None = None
         self.plan_text = (
             "WHAT CHANGES THE MODEL?\n"
-            "Collecting practice recordings has not changed model weights. This workflow creates a trained Rumble adapter with actual audio/decoder weight updates.\n\n"
+            "Saving voice recordings and corrections has not changed model weights. This workflow trains on your confirmed audio/text pairs to create a Rumble adapter with actual audio/decoder weight updates.\n\n"
             "2. RECORD EVALUATION AUDIO\n"
             "Read eight new prompts. These clips are NEVER used to train weights; they test whether learning generalizes. Recording them does not change the model.\n\n"
             "3. FINE-TUNE & EVALUATE\n"
@@ -156,14 +164,30 @@ class TrainingWindow:
             "Only a candidate that passes evaluation can be activated, and only with your approval. Until then the active model stays unchanged. Original weights remain available for rollback in Model.\n\n"
             "No uploads or model downloads. Back to recordings cancels this run, not your saved practice recordings.\n\n"
         )
-        if self.final is not None:
+        if use_saved_evaluation:
+            self.plan_text = (
+                "TRAIN FROM SAVED AUDIO AND CORRECTIONS\n"
+                "Confirmed audio/text pairs update actual local Rumble audio/decoder LoRA weights. "
+                "No new recordings are needed. Separate saved command contexts are held out for "
+                "development and final evaluation; evaluation audio is NEVER used to train weights.\n\n"
+                "Development loss selects the checkpoint. Eight evaluation clips, including four "
+                "broad-coverage clips, compare original/current/candidate raw recognition without "
+                "hints or text replacements. Existing pace labels are retained, never invented. "
+                "A passing candidate must not regress in any measured pace or broad-coverage check.\n\n"
+                "Manual mode: choose Fine-tune & evaluate, then optionally activate a passing improvement. "
+                "Automatic voice learning is on by default in Speech model > Model; it waits until "
+                "DOSBox and settings are closed and needs neither this wizard nor further confirmation.\n\n"
+            )
+        if not self.problem:
             self.plan_text += (
                 f"DATA READY: {len(dataset['train'])} clips for weight updates; "
-                f"{len(dataset['development'])} for checkpoint selection; 8 new clips for evaluation only.\n\n"
+                f"{len(dataset['development'])} for checkpoint selection; "
+                f"8 {'saved' if use_saved_evaluation else 'new'} clips for evaluation only.\n\n"
             )
             for name, rows in dataset.items():
                 self.plan_text += name.upper() + "\n" + "\n".join(row["reference"] for row in rows) + "\n\n"
-            self.plan_text += "EVALUATION ONLY - NEVER TRAINED\n" + "\n".join(item["text"] for item in self.final.reserved)
+            if self.final is not None:
+                self.plan_text += "EVALUATION ONLY - NEVER TRAINED\n" + "\n".join(item["text"] for item in self.final.reserved)
         self._plan_signature = ""
         self._capture_signature: Any = None
         self.capture_page.columnconfigure(0, weight=1)
@@ -292,13 +316,17 @@ class TrainingWindow:
             if widget.winfo_exists():
                 widget.grid()
 
+    @property
+    def evaluation_ready(self) -> bool:
+        return bool(self.request.get("dataset", {}).get("final")) or self.final is not None and self.final.completed
+
     def train(self) -> None:
-        if self.final is None or not self.final.completed or self.process is not None or self.suspended:
-            raise TrainingError("Finish the eight reserved recordings before starting training.")
+        if not self.evaluation_ready or self.process is not None or self.suspended:
+            raise TrainingError("Eight independent evaluation recordings must be available before starting training.")
         self.stop_playback()
         self.reserve_prompts()
-        final_rows = []
-        for index, item in enumerate(self.final.evidence):
+        final_rows = self.request["dataset"].get("final", []).copy()
+        for index, item in enumerate(self.final.evidence if self.final is not None and not final_rows else []):
             recording = self.final.store.load(item["key"])
             final_rows.append({
                 "key": item["key"], "store": str(self.final.store.root),
@@ -312,7 +340,8 @@ class TrainingWindow:
         if not messagebox.askokcancel(
             "Start actual Rumble fine-tuning?",
             f"Use {len(self.request['dataset']['train'])} verified training clips and "
-            f"{len(self.request['dataset']['development'])} development clips; the eight new clips are evaluation only.\n\n"
+            f"{len(self.request['dataset']['development'])} development clips; the eight "
+            f"{'saved' if self.saved_evaluation else 'new'} clips are evaluation only.\n\n"
             "Update local audio/decoder LoRA weights for at most two epochs, then evaluate. Prefer supported GPU; otherwise CPU. "
             "Your active model stays unchanged until you approve a passing candidate. Start?",
             parent=self.window,
@@ -350,7 +379,7 @@ class TrainingWindow:
             status_path = self.run / "status.json"
             data = None
             if status_path.exists():
-                data = json.loads(status_path.read_text(encoding="utf-8"))
+                data = read_json(status_path)
                 self.message.set(data["message"])
             if self.process.poll() is not None and self.suspended:
                 self.log.close()
@@ -364,14 +393,14 @@ class TrainingWindow:
         finished = self.process is not None and self.process.poll() is not None
         result = ""
         if finished and (self.run / "status.json").exists():
-            result = json.loads((self.run / "status.json").read_text(encoding="utf-8"))["state"]
+            result = read_json(self.run / "status.json")["state"]
         if result == "validated":
             stage = "STEP 4 OF 4 - candidate passed; activation is optional"
         elif finished:
             stage = "RESULT - active model unchanged; review details below"
         elif self.suspended or self.process is not None:
             stage = "STEP 3 OF 4 - updating/evaluating local adapter weights"
-        elif self.final is not None and self.final.completed:
+        elif self.evaluation_ready:
             stage = "STEP 3 OF 4 - ready to start actual weight updates"
         else:
             stage = "STEP 2 OF 4 - evaluation audio only; no weight updates"
@@ -392,7 +421,7 @@ class TrainingWindow:
             title, body = "Training and testing the candidate", "Local training and evaluation are in progress. Activation still requires your approval."
         elif self.suspended:
             title, body = "Preparing local training", "Waiting for the current model to release its resources. Your active model remains unchanged."
-        elif self.final is not None and self.final.completed:
+        elif self.evaluation_ready:
             title, body = "Ready for actual weight updates", "Use the saved training clips to fine-tune, then compare on the eight independent recordings."
         else:
             title, body = "Record an independent check", "Eight new clips will test the trained model. They are kept out of weight training."
@@ -404,7 +433,7 @@ class TrainingWindow:
         self.plan_page.set_metrics((
             (str(len(dataset.get("train", []))), "Training clips"),
             (str(len(dataset.get("development", []))), "Development"),
-            (f"{len(self.final.evidence) if self.final is not None else 0}/8", "Evaluation saved"),
+            (f"{len(self.request.get('dataset', {}).get('final', [])) if self.saved_evaluation else len(self.final.evidence) if self.final is not None else 0}/8", "Evaluation saved"),
         ))
         self.plan_page.note.set(
             self.message.get() if self.suspended or result in ("validated", "rejected")
@@ -421,7 +450,7 @@ class TrainingWindow:
         if result == "validated":
             self.activate_button.grid()
             self.activate_button.state(["!disabled"])
-        elif self.final is not None and self.final.completed:
+        elif self.evaluation_ready:
             self.train_button.grid()
             self.train_button.state(["!disabled"] if self.process is None and not self.suspended else ["disabled"])
         else:
@@ -493,7 +522,7 @@ class TrainingWindow:
     def use_candidate(self) -> None:
         if self.process is None or self.process.poll() is None:
             raise TrainingError("Wait for training and evaluation to finish.")
-        data = json.loads((self.run / "status.json").read_text(encoding="utf-8"))
+        data = read_json(self.run / "status.json")
         if data["state"] != "validated":
             raise TrainingError("The candidate did not pass raw evaluation.")
         if messagebox.askokcancel(

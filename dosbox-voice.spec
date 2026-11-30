@@ -24,6 +24,7 @@ if requested - {"rumble", "moonshine"}:
     raise ValueError("DOSBOX_VOICE_BENCHMARK_RUNTIMES accepts rumble,moonshine only")
 optional_packages = []
 if "rumble" in requested:
+    datas += collect_data_files("huggingface_hub")
     optional_packages += [
         ("torch", "torch"), ("transformers", "transformers"),
         ("soxr", "soxr"), ("jinja2", "Jinja2"),

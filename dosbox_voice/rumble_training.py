@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import tempfile
+import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 import numpy as np
 
@@ -16,6 +18,29 @@ from dosbox_voice.failure_recordings import FailureRecordingStore
 
 class TrainingError(RuntimeError):
     """A local training candidate could not be prepared or verified."""
+
+
+_T = TypeVar("_T")
+
+
+def _retry_windows_file_access(operation: Callable[[], _T]) -> _T:
+    attempt = 0
+    while True:
+        try:
+            return operation()
+        except OSError as exc:
+            # Python's text-file reader can expose CRT EACCES without a winerror.
+            sharing_conflict = getattr(exc, "winerror", None) in (5, 32, 33) or (
+                os.name == "nt" and isinstance(exc, PermissionError) and exc.errno == errno.EACCES
+            )
+            if not sharing_conflict or attempt == 19:
+                raise
+            attempt += 1
+            time.sleep(0.025)
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    return json.loads(_retry_windows_file_access(lambda: path.read_text(encoding="utf-8")))
 
 
 def adapter_root() -> Path:
@@ -31,7 +56,7 @@ def atomic_json(path: Path, data: dict[str, Any]) -> None:
             json.dump(data, stream, indent=2, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(path)
+        _retry_windows_file_access(lambda: temporary.replace(path))
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -106,7 +131,7 @@ def verify_adapter(adapter_id: str, base_path: Path, *, root: Path | None = None
     try:
         if (path / "candidate.json").stat().st_size > 2_000_000:
             raise TrainingError("Trained model manifest exceeds its size limit.")
-        manifest = json.loads((path / "candidate.json").read_text(encoding="utf-8"))
+        manifest = read_json(path / "candidate.json")
         if (
             manifest["schema"] != 1 or manifest["id"] != adapter_id
             or manifest["state"] != "validated" or manifest["base_path"] != str(base_path.resolve())
@@ -137,6 +162,7 @@ def verify_adapter(adapter_id: str, base_path: Path, *, root: Path | None = None
 def split_collection(
     store: FailureRecordingStore, evidence: list[dict[str, Any]], *,
     check_cancel: Callable[[], None] | None = None,
+    reserve_evaluation: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     from dosbox_voice.calibration import command_words
 
@@ -158,11 +184,11 @@ def split_collection(
             continue
         rows[digest] = {
             "key": item["key"], "store": str(store.root), "sha256": digest,
-            "reference": recording.reference, "profile": asdict(recording.profile),
+            "reference": recording.reference, "source": item["source"], "profile": asdict(recording.profile),
             **({"tempo_condition": recording.tempo.condition} if recording.tempo is not None else {}),
         }
-        for group in ("source:" + " ".join(command_words(item["source"])),
-                      "reference:" + " ".join(command_words(recording.reference))):
+        for group in (" ".join(command_words(item["source"])),
+                      " ".join(command_words(recording.reference))):
             groups.setdefault(group, set()).add(digest)
     for digest in ambiguous:
         rows.pop(digest)
@@ -174,12 +200,45 @@ def split_collection(
         if overlapping:
             merged = set().union(*overlapping)
             components = [component for component in components if not component & merged] + [merged]
+    components.sort(key=lambda group: (
+        any("tempo_condition" in rows[digest] for digest in group), len(group), sorted(group),
+    ))
+    final: list[dict[str, Any]] = []
+    if reserve_evaluation:
+        reserved: set[str] = set()
+        selected: set[str] = set()
+        ordered = [digest for component in components for digest in sorted(component)]
+        tempo = any("tempo_condition" in row for row in rows.values())
+        requirements = [("faster", 2), ("varied", 2), ("broad", 4)] if tempo else [("focused", 4), ("broad", 4)]
+        for condition, count in requirements:
+            candidates = [
+                digest for digest in ordered if digest not in selected and (
+                    rows[digest].get("tempo_condition") in (None, "natural") if condition == "broad"
+                    else rows[digest].get("tempo_condition") == condition if tempo else True
+                )
+            ]
+            # Keep labelled natural speech in the check, without inventing pace labels for older audio.
+            if condition == "broad" and tempo:
+                natural = [digest for digest in candidates if rows[digest].get("tempo_condition") == "natural"]
+                preferred = [digest for digest in natural if digest in reserved] or natural[:1]
+                candidates = (
+                    preferred
+                    + [digest for digest in candidates if "tempo_condition" not in rows[digest]]
+                    + [digest for digest in natural if digest not in preferred]
+                )
+            for digest in candidates[:count]:
+                final.append({**rows[digest], "broad": condition == "broad"})
+                selected.add(digest)
+                reserved.update(next(component for component in components if digest in component))
+            if len(candidates) < count:
+                raise TrainingError(f"Not enough saved independent evaluation audio for {condition}: need {count}, found {len(candidates)}.")
+        if tempo and not any(row.get("tempo_condition") == "natural" for row in final):
+            raise TrainingError("Saved pace evaluation needs at least one confirmed natural-pace recording.")
+        components = [component for component in components if not component & reserved]
     development: list[dict[str, Any]] = []
     training: list[dict[str, Any]] = []
     # Prefer existing independent examples for development, not all of a new tempo study.
-    for component in sorted(components, key=lambda group: (
-        any("tempo_condition" in rows[digest] for digest in group), len(group), sorted(group),
-    )):
+    for component in components:
         if check_cancel is not None:
             check_cancel()
         target = development if len(development) < 8 else training
@@ -188,10 +247,46 @@ def split_collection(
         raise TrainingError(
             f"Need at least 20 independent training and 8 development clips (at most 12 seconds each). "
             f"Available after duplicate/family separation: {len(training)} train, {len(development)} development. "
-            "Continue collecting; eight fresh final-test clips will be recorded separately."
+            + ("Eight saved evaluation clips and their related contexts are held out."
+               if reserve_evaluation else "Eight final-test clips are reserved separately.")
         )
     training.sort(key=lambda row: "tempo_condition" not in row)
-    return {"train": training[:100], "development": development}
+    return {"train": training[:100], "development": development, **({"final": final} if reserve_evaluation else {})}
+
+
+def validate_dataset(splits: dict[str, list[dict[str, Any]]], *, tempo: bool, saved: bool) -> None:
+    from collections import Counter
+    from dosbox_voice.calibration import command_words
+
+    if set(splits) != {"train", "development", "final"} or len(splits["train"]) < 20 or len(splits["development"]) < 8 or len(splits["final"]) != 8:
+        raise TrainingError("Dataset readiness requirements are not satisfied.")
+    if sum(bool(row.get("broad")) for row in splits["final"]) != 4:
+        raise TrainingError("Final comparison needs four reserved broad-coverage clips.")
+    if tempo:
+        conditions = Counter(row.get("tempo_condition") for row in splits["final"])
+        if saved:
+            valid = (
+                conditions["faster"] == conditions["varied"] == 2 and conditions["natural"] >= 1
+                and set(conditions) <= {None, "natural", "faster", "varied"}
+                and all(bool(row.get("broad")) == (row.get("tempo_condition") in (None, "natural")) for row in splits["final"])
+            )
+        else:
+            valid = conditions == {"natural": 4, "faster": 2, "varied": 2} and all(
+                bool(row.get("broad")) == (row.get("tempo_condition") == "natural") for row in splits["final"]
+            )
+        if not valid:
+            raise TrainingError("Pace evaluation needs natural, two faster and two varied clips, with four broad-coverage clips.")
+    hashes = [row["sha256"] for split in splits.values() for row in split]
+    if len(hashes) != len(set(hashes)):
+        raise TrainingError("Duplicate audio leaked across dataset splits.")
+    owners: dict[str, str] = {}
+    for name, split in splits.items():
+        for row in split:
+            for text in (row["reference"], row.get("source", row["reference"])):
+                context = " ".join(command_words(text))
+                if owners.setdefault(context, name) != name:
+                    raise TrainingError("Related command contexts leaked across dataset splits.")
+            read_example(row)
 
 
 def read_example(row: dict[str, Any]) -> Any:
@@ -295,24 +390,9 @@ def run_worker(request_path: Path) -> int:
         import torch
         from transformers import AutoModelForMultimodalLM, AutoProcessor
         from peft import PeftModel
-        request = json.loads(request_path.read_text(encoding="utf-8"))
+        request = read_json(request_path)
         splits = request["dataset"]
-        if len(splits["train"]) < 20 or len(splits["development"]) < 8 or len(splits["final"]) != 8:
-            raise TrainingError("Dataset readiness requirements are not satisfied.")
-        if request.get("tempo_evaluation"):
-            from collections import Counter
-            if Counter(row.get("tempo_condition") for row in splits["final"]) != {"natural": 4, "faster": 2, "varied": 2} or any(
-                bool(row.get("broad")) != (row.get("tempo_condition") == "natural") for row in splits["final"]
-            ):
-                raise TrainingError("Tempo evaluation requires four natural broad clips, two faster and two varied clips.")
-        hashes = [row["sha256"] for split in splits.values() for row in split]
-        if len(hashes) != len(set(hashes)):
-            raise TrainingError("Duplicate audio leaked across dataset splits.")
-        if sum(row.get("broad", False) for row in splits["final"]) != 4:
-            raise TrainingError("Final comparison needs four reserved broad-coverage clips.")
-        for rows in splits.values():
-            for row in rows:
-                read_example(row)
+        validate_dataset(splits, tempo=bool(request.get("tempo_evaluation")), saved=bool(request.get("saved_evaluation")))
         path = RumbleAdapter(profile_for("rumble"))._resolve(allow_download=False)
         base_files = {
             file.name: file_hash(file) for file in path.iterdir()

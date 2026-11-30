@@ -11,19 +11,29 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
-from dosbox_voice.app import PreviewCommand, PreviewError, PreviewEvent, SpeechPreview, VoiceApp
+from dosbox_voice.app import PreviewCommand, PreviewError, PreviewEvent, SpeechPreview
 from dosbox_voice.configuration import AppConfig, ConfigError, parse_config_text
+from dosbox_voice.foreground import ForegroundError, dosbox_running
 from dosbox_voice.hotkey import HotkeyError
 from dosbox_voice.mapping import SequenceParseError
 from dosbox_voice.settings import build_settings_text, save_settings
-from dosbox_voice.transcription import TranscriptionError, create_model_manager, prepare_configured_model
+from dosbox_voice.transcription import TranscriptionError, create_model_manager
 from dosbox_voice.rumble_training import TrainingError
 from dosbox_voice.benchmark import BenchmarkError, export_report
 from dosbox_voice.benchmark_controller import BenchmarkController
+from dosbox_voice.speech_worker import create_tray_app, prepare_tray_model
 
 
 class TrayError(RuntimeError):
     """Raised when the desktop UI cannot start."""
+
+
+def _notification_text(message: str) -> str:
+    encoded = message.encode("utf-16-le")
+    if len(encoded) <= 510:
+        return message
+    # NOTIFYICONDATAW allows 255 UTF-16 units plus the terminating null.
+    return encoded[:504].decode("utf-16-le", errors="ignore") + "..."
 
 
 class RuntimeController:
@@ -33,9 +43,10 @@ class RuntimeController:
         self,
         config: AppConfig,
         *,
-        app_factory: Callable[..., Any] = VoiceApp,
-        prepare: Callable[..., Any] = prepare_configured_model,
+        app_factory: Callable[..., Any] = create_tray_app,
+        prepare: Callable[..., Any] = prepare_tray_model,
         clock: Callable[[], float] = monotonic,
+        process_probe: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.status = "Stopped"
@@ -62,6 +73,13 @@ class RuntimeController:
         self._pending_send: tuple[float, SpeechPreview, threading.Event] | None = None
         self._send_token: threading.Event | None = None
         self._clock = clock
+        self._process_probe = process_probe
+        self._next_probe = 0.0
+        self._game_running = False
+        self._probe_error: str | None = None
+        self._absent_since: float | None = None
+        self._runtime_requested = False
+        self.keep_loaded = False
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
         self.worker: threading.Thread | None = None
         self._app_factory = app_factory
@@ -105,6 +123,8 @@ class RuntimeController:
         if self.benchmark_active:
             raise TrayError("Leave Benchmark and wait for cleanup before restarting.")
         self.config = config
+        self._runtime_requested = True
+        self._failed = False
         self._preparation_required = False
         self._pending = "prepare" if prepare else "run"
         self.stop_event.set()
@@ -113,6 +133,7 @@ class RuntimeController:
 
     def wait_for_preparation(self, config: AppConfig) -> None:
         self.config = config
+        self._runtime_requested = False
         self._pending = None
         self._preparation_required = True
         self.stop_event.set()
@@ -121,6 +142,7 @@ class RuntimeController:
 
     def reject_model(self, config: AppConfig, message: str) -> None:
         self.config = config
+        self._runtime_requested = False
         self._pending = None
         self._preparation_required = False
         self._failed = True
@@ -141,6 +163,7 @@ class RuntimeController:
 
     def quit(self) -> None:
         self.quitting = True
+        self._runtime_requested = False
         self._pending = None
         self.stop_event.set()
         self._clear_preview()
@@ -171,7 +194,10 @@ class RuntimeController:
                 "Model preparation required" if self._preparation_required
                 else "Error" if self._failed else "Stopped"
             )
-        if self.worker is None and self._pending is not None and not self.quitting:
+        needed = self._sync_demand()
+        if self.worker is None and self._pending is not None and not self.quitting and (
+            self._pending == "prepare" or needed
+        ):
             self._start(self._pending)
         if self.benchmark_active and self.worker is None and not self.quitting:
             self.status = "Benchmark mode"
@@ -180,6 +206,61 @@ class RuntimeController:
             self.recording_revision += 1
         self._poll_preview()
         return messages
+
+    def _lifecycle_message(self, message: str) -> None:
+        logging.getLogger(__name__).info(message)
+        self.events.put(("log", message))
+
+    def _sync_demand(self) -> bool:
+        if self._process_probe is None or self.quitting:
+            return True
+        now = self._clock()
+        if now >= self._next_probe:
+            self._next_probe = now + 2.0
+            try:
+                self._game_running = self._process_probe()
+            except (ForegroundError, OSError) as exc:
+                message = f"ERROR: DOSBox process monitoring failed: {exc}. Keeping voice input loaded."
+                if message != self._probe_error:
+                    self._lifecycle_message(message)
+                self._probe_error = message
+            else:
+                if self._probe_error is not None:
+                    self._lifecycle_message("DOSBox process monitoring recovered.")
+                self._probe_error = None
+        needed = (
+            self._game_running or self._probe_error is not None or self.keep_loaded
+            or self.preview_mode.is_set() or self.automatic_recording.is_set()
+            or self.review_pause_event.is_set()
+        )
+        if needed:
+            self._absent_since = None
+        elif self._absent_since is None:
+            self._absent_since = now
+        if (
+            not self._runtime_requested or self.quitting or self.benchmark_active
+            or self.preparing or self._failed
+        ):
+            return needed
+        if needed:
+            if self.worker is None:
+                self._pending = "run"
+        elif self.worker is None:
+            if self.status != "Waiting for DOSBox (model unloaded)":
+                self._lifecycle_message(
+                    "Speech model unloaded. Waiting for DOSBox, Test/Calibration, or Keep voice input loaded."
+                )
+            self.status = "Waiting for DOSBox (model unloaded)"
+        elif (
+            self._operation == "run" and not self.stop_event.is_set()
+            and self._absent_since is not None and now - self._absent_since >= 30.0
+            and not getattr(self.current_app, "busy", False)
+        ):
+            self.stop_event.set()
+            self._clear_preview()
+            self.status = "Unloading speech model"
+            self._lifecycle_message("No DOSBox process for 30 seconds; unloading the speech worker.")
+        return needed
 
     def receive_flagged(self, recording: Any) -> None:
         if recording.key is None:
@@ -397,8 +478,14 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         raise TrayError(f"Could not open the settings window: {exc}") from exc
     root.withdraw()
     root.title("DOSBox Voice settings")
-    controller = RuntimeController(config)
+    controller = RuntimeController(config, process_probe=dosbox_running)
     benchmark = BenchmarkController(controller)
+    from dosbox_voice.failure_recordings import FailureRecordingError, FailureRecordingStore
+    from dosbox_voice.recording_audit import CorrectionTrainingMonitor
+    from dosbox_voice.automatic_training import AutomaticTraining
+
+    correction_monitor = CorrectionTrainingMonitor(FailureRecordingStore(), repeat=True)
+    automatic_training = AutomaticTraining(controller, correction_monitor.store)
     review_view: Any = None
     calibration_view: Any = None
     calibration: Any = None
@@ -501,7 +588,22 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         if event.widget is root and not controller.quitting:
             test_selection()
 
-    def open_review(training: bool = False) -> None:
+    def correction_saved() -> None:
+        correction_monitor.request(controller.config.transcription)
+
+    def fine_tune_corrections() -> None:
+        if controller.config.transcription.model != "rumble":
+            raise PreviewError("Local voice fine-tuning is available for Rumble only.")
+        if controller.preparing or controller.quitting or benchmark.active or controller.review_pause_event.is_set():
+            raise PreviewError("Finish the current operation before preparing fine-tuning.")
+        if open_review(True):
+            if review_view is not None:
+                review_view.close()
+            view.select("calibration")
+            show_settings()
+            calibration_view.analyze_saved()
+
+    def open_review(training: bool = False) -> bool:
         nonlocal review_store, review_view, calibration_view, calibration
         from dosbox_voice.calibration import CalibrationController
         from dosbox_voice.failure_recordings import FailureRecordingError, FailureRecordingStore
@@ -523,11 +625,16 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
                 calibration_view.open()
             else:
                 if review_view is None:
-                    review_view = FailureReviewWindow(root, controller, review_store)
+                    review_view = FailureReviewWindow(
+                        root, controller, review_store,
+                        on_saved=correction_saved, on_train=fine_tune_corrections,
+                    )
                 review_view.open()
+            return True
         except (FailureRecordingError, PreviewError) as exc:
             logging.getLogger(__name__).exception("Could not open recording review")
             messagebox.showerror("Recording review", str(exc), parent=root)
+            return False
 
     view.notebook.bind("<<NotebookTabChanged>>", test_selection, add="+")
     view.speech_notebook.bind("<<NotebookTabChanged>>", test_selection, add="+")
@@ -633,7 +740,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         nonlocal original, persisted
         if controller.quitting:
             return
-        if controller.preparing or benchmark.active or (calibration is not None and calibration.training is not None):
+        if controller.preparing or benchmark.active or automatic_training.active or (calibration is not None and calibration.training is not None):
             messagebox.showerror(
                 "Model preparation in progress",
                 "Wait for model preparation or leave Benchmark before changing settings.", parent=root,
@@ -677,6 +784,22 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             raise ConfigError("Select and save Rumble before activating its trained version.")
         view.set_value("transcription", "rumble_adapter", adapter_id)
         save()
+
+    def activate_automatically(adapter_id: str) -> None:
+        nonlocal original, persisted
+        if view.dirty or persisted.transcription != automatic_training.report.profile:
+            raise ConfigError("Saved speech settings changed during automatic fine-tuning.")
+        text, updated = build_settings_text(
+            original, {"transcription": {"rumble_adapter": adapter_id}}, phrases.get("1.0", "end-1c"),
+        )
+        if not create_model_manager(updated.transcription).has_preparation_marker():
+            raise ConfigError("The trained model is not locally prepared; no settings were changed.")
+        save_settings(path, original, text)
+        original, persisted = text, updated
+        view.set_value("transcription", "rumble_adapter", adapter_id)
+        view.mark_saved()
+        controller.restart(effective_config(updated))
+        correction_monitor.request(updated.transcription)
 
     def prepare_model() -> None:
         if controller.preparing or benchmark.active:
@@ -744,6 +867,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             return
         if prepared:
             controller.restart(effective_config(persisted))
+            correction_monitor.request(persisted.transcription, force=True)
             if not view.dirty:
                 view.feedback.set("Saved. Restarting voice input...")
         else:
@@ -755,6 +879,8 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
 
     def quit_app() -> None:
         gpu_cancel.set()
+        correction_monitor.close()
+        automatic_training.close()
         if calibration is not None:
             calibration.cancel()
         benchmark.leave()
@@ -807,6 +933,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             miss_confirmation = MissConfirmationWindow(
                 root, store, key, finish_miss_confirmation,
                 spoken_punctuation=controller.config.injection.spoken_punctuation,
+                on_saved=correction_saved,
             )
         except (FailureRecordingError, tk.TclError) as exc:
             finish_miss_confirmation()
@@ -832,6 +959,10 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
                 enqueue("pause"),
             ),
             pystray.MenuItem("Restart voice input", enqueue("restart")),
+            pystray.MenuItem(
+                "Keep voice input loaded", enqueue("keep-loaded"),
+                checked=lambda item: controller.keep_loaded,
+            ),
             pystray.MenuItem("Quit", enqueue("quit")),
         ),
     )
@@ -888,9 +1019,47 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
                 controller.toggle_pause()
             elif command == "restart" and not controller.preparing and not controller.benchmark_active:
                 restart_saved_runtime()
+            elif command == "keep-loaded":
+                controller.keep_loaded = not controller.keep_loaded
+                icon.update_menu()
             elif command == "quit":
                 quit_app()
         messages = controller.poll() if tray_ready.is_set() else []
+        if not controller.quitting and not benchmark.active and not (calibration is not None and calibration.active):
+            try:
+                report = correction_monitor.poll(controller.config.transcription)
+                if report is not None:
+                    if controller.config.learning.automatic_fine_tuning:
+                        automatic_training.offer(report)
+                    else:
+                        message = (
+                            f"FINE-TUNING READY: {report.stats['training']} training and "
+                            f"{report.stats['development']} development clips from confirmed recordings. "
+                            "Open Speech model > Test > Review misses > Fine-tune from my corrections. "
+                            "Manual training and activation require your approval."
+                        )
+                        logging.getLogger(__name__).info(message)
+                        messages.append(message)
+            except (FailureRecordingError, OSError, ValueError, RuntimeError) as exc:
+                logging.getLogger(__name__).exception("Could not check correction training readiness")
+                messages.append(f"ERROR: Could not check correction training readiness: {exc}")
+        if not controller.quitting:
+            was_automatic_training = automatic_training.active
+            messages.extend(automatic_training.poll(
+                controller.config.transcription,
+                enabled=controller.config.learning.automatic_fine_tuning,
+                idle=(
+                    tray_ready.is_set() and not startup_pending and not controller._game_running
+                    and controller._probe_error is None and not controller.preparing
+                    and not benchmark.active and not (calibration is not None and calibration.active)
+                    and not controller.review_pause_event.is_set() and not controller.preview_mode.is_set()
+                    and not controller.keep_loaded and not controller.pause_event.is_set()
+                    and root.state() == "withdrawn" and not view.dirty
+                ),
+                activate=activate_automatically,
+            ))
+            if was_automatic_training and not automatic_training.active:
+                controller.set_test_mode(root.state() in ("normal", "zoomed") and view.testing)
         was_benchmark_active = benchmark.active
         messages.extend(benchmark.poll())
         if was_benchmark_active and not benchmark.active and not controller.quitting:
@@ -906,12 +1075,15 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             log.see("end")
             log.configure(state="disabled")
             for message in messages:
-                if message.startswith("MISS FLAGGED:"):
+                if message.startswith((
+                    "MISS FLAGGED:", "FINE-TUNING READY:", "VOICE LEARNING: Automatically fine-tuning",
+                    "VOICE LEARNING: Improved", "VOICE LEARNING: Current",
+                )):
                     try:
-                        icon.notify(message, "DOSBox Voice")
+                        icon.notify(_notification_text(message), "DOSBox Voice")
                     except (OSError, NotImplementedError) as exc:
-                        logging.getLogger(__name__).exception("Could not show miss notification")
-                        messagebox.showerror("Miss saved; notification failed", str(exc), parent=root)
+                        logging.getLogger(__name__).exception("Could not show recording notification")
+                        messagebox.showerror("Recording notification failed", str(exc), parent=root)
                 if message.startswith("ERROR:"):
                     show_settings()
                     view.select(
@@ -999,6 +1171,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
     try:
         if not reload_settings():
             raise TrayError("Could not load settings; voice input was not started.")
+        correction_monitor.request(controller.config.transcription)
         icon.run_detached(setup=setup_icon)
         root.after(100, tick)
         root.mainloop()
@@ -1011,6 +1184,8 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
     except (tk.TclError, OSError, RuntimeError) as exc:
         raise TrayError(f"Tray UI failed: {exc}") from exc
     finally:
+        correction_monitor.close()
+        automatic_training.close()
         controller.quit()
         if controller.worker is not None:
             controller.worker.join()

@@ -200,6 +200,6 @@ def describe(analysis: dict[str, Any], prompts: list[dict[str, str]] | None) -> 
             lines.append(f"{item['reason']}: {item['text']}")
     else:
         lines.extend(("", "Continue collecting prepares another new-word round."))
-    lines.extend(("", "NEXT STEP: ACTUAL MODEL LEARNING", "This collection step has saved audio/text pairs, not changed your active weights. Choose Prepare fine-tuning: record independent evaluation audio, then explicitly fine-tune Rumble and evaluate the candidate before optional activation.", "", "LIMITS"))
+    lines.extend(("", "NEXT STEP: ACTUAL MODEL LEARNING", "This collection step has saved audio/text pairs, not changed your active weights. Automatic voice learning is on by default: it uses independent saved evaluation audio, waits until DOSBox and settings are closed, and applies only passing improvements. Prepare fine-tuning opens the optional manual workflow; no new recordings are needed.", "", "LIMITS"))
     lines.extend(analysis["warnings"])
     return "\n".join(lines)
