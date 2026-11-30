@@ -458,7 +458,7 @@ class BenchmarkView:
                 "Selected models need weights. Choose Prepare models to confirm their download."
             )
         elif self.mode.get() == "Quick: 1 pass":
-            note = "Quick: one replay per prompt, up to two models in parallel. Accuracy only; latency is not scored."
+            note = "Quick: one replay per prompt; CPU models may run in parallel. GPU-enabled comparisons run sequentially. Accuracy only; latency is not scored."
         else:
             note = "Full: three warm replays per prompt, one model at a time for isolated latency scores."
         report = controller.report

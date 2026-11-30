@@ -14,6 +14,10 @@ installation, command prompt, or `.cmd` launcher is needed. Keep the adjacent
 The app starts in the Windows notification area. Open **Settings...** from its
 microphone icon to configure it.
 
+Download the portable ZIP from [GitHub Releases](https://github.com/flesrouy/dosbox-voice/releases).
+Release downloads include CPU runtimes for Whisper, Rumble and Moonshine, not
+model weights or NVIDIA libraries. Extract the entire ZIP before starting it.
+
 The speech model is not bundled. On a new machine, use **Speech model > Prepare
 saved model** to explicitly download and verify it. Existing prepared models
 are reused, and normal voice recognition remains offline. Configuration stays
@@ -33,6 +37,66 @@ For command-line use, the executable accepts the same options:
 help, and version commands without `--console` display their results in a
 dialog. This is an unsigned portable build; Windows may display a reputation
 warning. No installer, startup registration, or administrator access is needed.
+
+### Optional NVIDIA GPU setup
+
+CPU operation remains the default; GPU setup is optional. In **Speech model >
+Model**, choose **Download GPU support...**, read the confirmation, and accept
+the approximately **3.5 GiB** download. Allow at least **12 GiB free disk space**
+for downloading/extraction. You can cancel using the same button. Downloads come
+directly from official PyTorch/PyPI servers, are checked against pinned SHA-256
+hashes before extraction, and are activated only after the complete setup succeeds.
+No model weights or audio leave or enter the app as part of this operation.
+Files and their licenses are stored under `%LOCALAPPDATA%\dosbox-voice\gpu`,
+outside the portable app; a failed setup does not replace a previous installation.
+
+The supplied runtime combination needs **Windows x64, NVIDIA Turing or newer
+(compute capability 7.5+), and a compatible NVIDIA driver**. Install/update your
+driver from [NVIDIA driver downloads](https://www.nvidia.com/Download/index.aspx).
+Older GPUs, including Pascal/Quadro P-series cards, are not supported by this
+optional runtime combination. Source-mode automatic setup needs Python 3.12;
+the portable executable already includes the correct interpreter.
+
+After setup, select **Processing device = auto** and **Compute precision = auto**
+for **Whisper or Rumble**, then **Save changes** and **Prepare saved model**.
+Saved explicit CPU choices are never changed by downloading libraries.
+`auto` chooses CPU when the required runtime/hardware is unavailable or
+unsupported: Whisper uses CPU int8/GPU int8_float16; Rumble uses CPU float32/GPU
+BF16 where supported, otherwise FP16. Activity/startup diagnostics and benchmark
+runtime details identify the effective device/precision. Explicit `cuda` requests
+fail visibly when unavailable. Once CUDA loading/inference starts, errors such as
+insufficient VRAM are reported rather than silently retried on CPU.
+
+Model weights are still prepared separately through **Prepare saved model** and
+reused offline. **Moonshine remains CPU-only**: its pinned native runtime ships
+CPU-optimized models, not a Windows CUDA provider. Rumble CUDA runs in a separate
+local process so its CUDA 13 libraries cannot conflict with Whisper's CUDA 12
+libraries. Comparisons honor the saved processing device (`cpu`, `auto`, or
+`cuda`; Moonshine stays CPU-only) and run sequentially for GPU-enabled settings
+to avoid contention; otherwise CPU
+quick comparisons retain their existing parallel behavior. Rumble training keeps
+its existing runtime/device policy; the inference add-on does not change it.
+
+For console setup (this command explicitly authorizes runtime downloads):
+
+```powershell
+& ".\DOSBox Voice.exe" --console --install-gpu-runtime
+```
+
+For manual/source setups, see [faster-whisper GPU requirements and download
+options](https://github.com/SYSTRAN/faster-whisper#gpu),
+[NVIDIA CUDA downloads](https://developer.nvidia.com/cuda-downloads),
+[NVIDIA cuDNN downloads](https://developer.nvidia.com/cudnn-downloads), and the
+[PyTorch installation selector](https://pytorch.org/get-started/locally/).
+Whisper needs CUDA **12** cuBLAS and cuDNN **9**; installing a CUDA-enabled Torch
+wheel alone does not satisfy this. System Python `pip install` commands do not
+modify the frozen executable. Keep manually managed libraries separate from
+`_internal`; use the in-app installer for the portable build instead of replacing
+its DLLs or copying incompatible CUDA families together.
+
+GPU acceleration is not guaranteed to beat CPU for short recordings. Actual
+latency, accuracy and VRAM use depend on the GPU and model; compare accepted
+recordings on the target machine before changing your normal setup.
 
 ### Run from source
 
@@ -306,7 +370,8 @@ Streaming. The alternative runtimes are optional: for source use, install
 does not require those packages; Rumble/Moonshine gameplay does. The verified Windows x64/Python 3.12
 runtime versions are Transformers 5.24.1, Torch 2.15.0, and
 moonshine-voice 0.1.6; these are compatibility pins, not claims about minimum
-versions. Rumble needs the native Qwen3-ASR APIs and uses CPU float32.
+versions. Rumble needs the native Qwen3-ASR APIs and defaults to CPU float32;
+optional GPU setup enables automatic CUDA inference with backend-appropriate precision.
 Moonshine requires its x64 Windows native library.
 **Check model availability** explains
 missing dependencies, missing files, and preparation status.
@@ -444,12 +509,13 @@ model** and `--prepare-model` also prepare the selected backend explicitly.
 Selecting a model does not download anything or silently change your saved
 profile before Save.
 
-The initial alternative profiles are CPU/English only: Rumble uses `float32`,
-Moonshine uses native quantized `int8`. The UI sets their compatible options
-and disables device, precision, language, beam and VAD editing. Returning to
-Whisper restores the options you had before switching in that window. Hand-edited
-alternative configurations must use `device = "cpu"`, `language = "en"`,
-`beam_size = 1`, `vad_filter = false` and the backend's precision; incompatible
+Alternative profiles use English: Rumble defaults to CPU `float32` but permits
+`auto`/`cuda` and supported precision choices after optional GPU setup. Moonshine
+uses CPU native quantized `int8`. The UI disables unsupported controls; Rumble's
+device and precision remain editable. Returning to Whisper restores the options
+you had before switching in that window. Alternative configurations must use
+`language = "en"`, `beam_size = 1`, `vad_filter = false` and a compatible
+device/precision (Moonshine requires `device = "cpu"`); incompatible
 settings are rejected before saving or startup. Non-16-kHz microphone audio is
 resampled locally for alternatives. Recognition still completes after releasing
 push to talk; this is not continuous live-streaming dictation. The default
@@ -920,3 +986,59 @@ the desktop UI, audio capture libraries, and the native speech runtime, but
 not downloaded Whisper models. A folder build avoids unpacking these large
 libraries into a temporary directory on every launch. Model files and user
 settings remain outside the application folder.
+
+### Reproducible releases
+
+The **Windows release** GitHub Actions workflow builds on Windows Server 2022
+with Python **3.12.10 x64**. It installs `requirements-release.lock` with hash
+verification, including the official CPU-only Torch wheel, and keeps the normal
+`dist\DOSBox Voice` folder build. No UPX or single-file extraction is used:
+the native inference engines retain their optimizations without unpacking large
+libraries on every startup.
+
+For an equivalent local release build:
+
+```powershell
+py -3.12 -m venv .venv-benchmark
+.\.venv-benchmark\Scripts\python.exe -m pip install --require-hashes -r requirements-release.lock
+.\.venv-benchmark\Scripts\python.exe -m pip install --no-deps --no-build-isolation -e .
+.\scripts\build-release.ps1
+```
+
+The helper stops only verified exact-path instances of the existing portable
+executable before rebuilding it, runs tests, creates a ZIP, and runs offline
+version/configuration/native-runtime checks on an extracted copy. It does not
+access the microphone, initialize the tray, inject keyboard input, or download
+model weights during those checks. Native-runtime checks establish packaging,
+not real inference accuracy or speed. The ZIP must be smaller than GitHub's
+2 GiB per-file limit; an oversized build fails instead of silently omitting
+runtimes or creating split archives.
+
+Run **Actions > Windows release > Run workflow**, select the source branch,
+and enter a **Version** without the `v` prefix (for example `0.1.1`). Leave
+**Publish release** unchecked for a downloadable `windows-x64` artifact
+containing the ZIP, `SHA256SUMS.txt` and `build-info.json`. An artifact-only run
+can also leave Version blank to use the source version.
+
+To publish directly from that screen, enter a new, unused version and check
+**Publish release**. After a successful build, the workflow creates the version
+tag on the exact source commit and publishes the release. You do not need to
+edit `pyproject.toml` or `dosbox_voice\__init__.py`: both are stamped in the
+temporary build checkout before dependency installation and packaging, without
+committing generated changes. The executable, package metadata, ZIP filename
+and release tag therefore share the supplied version. Source checkouts keep
+their development version; the tag identifies the source, while the workflow
+applies its release version.
+
+Alternatively, pushing a `v<version>` tag (for example `v0.1.1`) triggers the
+same build and stamps its version automatically. Optional `aN`, `bN` and `rcN`
+suffixes produce prereleases. The workflow checks uploaded checksums and creates
+a draft before publishing; existing tags and releases are never overwritten.
+A failed publish may leave a tag or draft for manual inspection; a new manual
+publish cannot reuse an existing tag.
+
+Local release files are in `dist\release`. Verify a downloaded ZIP with
+`Get-FileHash -Algorithm SHA256` against `SHA256SUMS.txt`. Builds remain unsigned.
+Build provenance records dependency versions, the source commit and lock-file
+hash. Dependency-lock updates should be resolved and tested on Windows x64
+Python 3.12; keep the existing tested Transformers/Torch/Moonshine API pins.

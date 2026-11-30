@@ -1391,6 +1391,8 @@ def test_alternative_speech_selection_saves_and_restores_whisper_options(
             disabled = key in ("device", "compute_type", "language", "beam_size", "vad_filter") or (
                 key in ("context", "rumble_adapter") and model != "rumble"
             )
+            if model == "rumble" and key in ("device", "compute_type"):
+                disabled = False
             assert view.controls[("transcription", key)].instate(["disabled"]) is disabled
         text, config = build_settings_text(original, {"transcription": values}, "")
         save_settings(path, original, text)
@@ -1400,6 +1402,12 @@ def test_alternative_speech_selection_saves_and_restores_whisper_options(
             actual = view.get_value("transcription", key)
             assert actual == (str(value) if isinstance(value, int) and not isinstance(value, bool) else value)
             assert view.controls[("transcription", key)].instate(["disabled"]) is (key in ("context", "rumble_adapter"))
+        if model == "rumble":
+            gpu = replace(whisper, model="rumble", device="auto", compute_type="auto", language="en", beam_size=1, vad_filter=False)
+            monkeypatch.setattr(SettingsView, "_configure_style", lambda self: None)
+            saved_view = SettingsView(tk.Toplevel(root), AppConfig(transcription=gpu), path, force_dry_run=True)
+            assert saved_view.get_value("transcription", "device") == "auto"
+            assert saved_view.get_value("transcription", "compute_type") == "auto"
     finally:
         root.destroy()
 

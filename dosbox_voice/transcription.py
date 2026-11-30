@@ -62,6 +62,8 @@ class WhisperModelManager:
         self.state_path = (state_path or default_model_state_path()).resolve()
         self._download_model = download_model
         self._model_factory = model_factory
+        self.effective_device = config.device
+        self.effective_precision = config.compute_type
 
     def prepare(self, output: Callable[[str], None] = print) -> PreparedModel:
         output(f"Configured model: {self._config.model!r}")
@@ -139,11 +141,17 @@ class WhisperModelManager:
                 use_auth_token=False,
             )
         ).resolve()
+        device, precision = self._config.device, self._config.compute_type
+        if device != "cpu" or precision == "auto":
+            from dosbox_voice.gpu_runtime import whisper_options
+
+            device, precision = whisper_options(device, precision)
         model = model_factory(
             str(model_path),
-            device=self._config.device,
-            compute_type=self._config.compute_type,
+            device=device,
+            compute_type=precision,
         )
+        self.effective_device, self.effective_precision = device, precision
         return model_path, model
 
     def _dependencies(self) -> tuple[Callable[..., str], Callable[..., Any]]:
@@ -216,6 +224,13 @@ class WhisperTranscriber:
         self._config = config
         self._manager = manager or WhisperModelManager(config)
         self._model: Any = None
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        device = getattr(self._manager, "effective_device", self._config.device)
+        precision = getattr(self._manager, "effective_precision", self._config.compute_type)
+        reason = " (auto: GPU runtime/hardware unavailable or unsupported)" if self._config.device == "auto" and device == "cpu" else ""
+        return (f"Speech runtime: Whisper {device} / {precision}{reason}",)
 
     @property
     def loaded(self) -> bool:
@@ -304,7 +319,12 @@ class AlternativeModelManager:
         from dosbox_voice.benchmark_models import create_adapter
 
         adapter = create_adapter(
-            self._config.model, **({"context": self._config.context} if self._config.context else {}),
+            self._config.model,
+            **({"context": self._config.context} if self._config.context else {}),
+            **({"device": self._config.device, "precision": self._config.compute_type}
+               if self._config.model == "rumble" and (
+                   self._config.device != "cpu" or self._config.compute_type == "auto"
+               ) else {}),
         )
         if self._config.rumble_adapter:
             adapter.adapter_id = self._config.rumble_adapter
@@ -382,6 +402,14 @@ class AlternativeTranscriber:
         self._manager = manager or AlternativeModelManager(config)
         self._sample_rate = sample_rate
         self._model: Any = None
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        info = getattr(self._model, "runtime_info", None)
+        if info is None:
+            return ()
+        suffix = ". Moonshine is CPU-only." if info.get("latency_kind") else f". {info.get('selection_reason', '')}"
+        return (f"Speech runtime: {info['device']} / {info['precision']}{suffix}",)
 
     @property
     def loaded(self) -> bool:

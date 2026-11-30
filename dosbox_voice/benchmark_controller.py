@@ -124,7 +124,11 @@ class BenchmarkController:
         if self._adapter_factory is not None:
             return self._adapter_factory(key)
         from dosbox_voice.benchmark_models import create_adapter
-        return create_adapter(key, cpu_threads=cpu_threads)
+        device = self.runtime.config.transcription.device
+        return create_adapter(
+            key, cpu_threads=cpu_threads,
+            **({"device": device} if device != "cpu" else {}),
+        )
 
     def _start_when_ready(self, operation: str, work: Callable[[], Any]) -> None:
         if self.active:
@@ -378,6 +382,8 @@ class BenchmarkController:
             raise BenchmarkError(f"Accept all {len(PROMPTS)} prompts before comparing.")
         corpus = self.corpus
         workers = min(2, len(profiles), os.cpu_count() or 1) if quick else 1
+        if self.runtime.config.transcription.device != "cpu":
+            workers = 1
         cpu_threads = max(1, (os.cpu_count() or 1) // workers) if quick else None
 
         def compare_models() -> dict[str, Any]:
