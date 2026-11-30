@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable
@@ -10,6 +11,7 @@ from dosbox_voice.guided_ui import SummaryCard, layout_actions, set_grid_visible
 from dosbox_voice.calibration import GAME_PROMPTS, CalibrationController, command_words
 from dosbox_voice.calibration_analysis import alignment, spelling_note
 from dosbox_voice.rumble_training import TrainingError
+from dosbox_voice.mapping import SequenceParseError, apply_spoken_punctuation, restore_spoken_punctuation
 from dosbox_voice.failure_recordings import (
     FailureRecordingError, FailureRecordingStore, recording_diagnostics, word_error_label,
 )
@@ -18,7 +20,7 @@ from dosbox_voice.failure_recordings import (
 def review_action(parent: tk.Misc, action: Callable[[], Any]) -> Any:
     try:
         return action()
-    except (FailureRecordingError, PreviewError, TrainingError) as exc:
+    except (FailureRecordingError, PreviewError, TrainingError, SequenceParseError) as exc:
         logging.getLogger(__name__).exception("Recording review failed")
         messagebox.showerror("Recording review", str(exc), parent=parent)
         return None
@@ -76,12 +78,70 @@ def review_window(root: tk.Tk, title: str) -> tk.Toplevel:
     return window
 
 
+def _activate_windows_dialog(window: tk.Toplevel) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.GetForegroundWindow.argtypes = ()
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.argtypes = ()
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    hwnd = int(window.wm_frame(), 16)
+    if user32.SetForegroundWindow(hwnd):
+        return
+
+    current_thread = kernel32.GetCurrentThreadId()
+    foreground_thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+    if not foreground_thread or foreground_thread == current_thread:
+        raise tk.TclError("Windows did not bring the correction dialog to the foreground.")
+    # Share the foreground input queue only during activation; never send keys.
+    if not user32.AttachThreadInput(current_thread, foreground_thread, True):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        activated = user32.SetForegroundWindow(hwnd)
+    finally:
+        if not user32.AttachThreadInput(current_thread, foreground_thread, False):
+            raise ctypes.WinError(ctypes.get_last_error())
+    if not activated:
+        raise tk.TclError("Windows did not bring the correction dialog to the foreground.")
+
+
+class CorrectionReference:
+    def __init__(self, source: str, *, spoken_punctuation: bool) -> None:
+        self.source = source
+        self.show_words = not spoken_punctuation
+
+    def display(self) -> str:
+        return self.source if self.show_words else apply_spoken_punctuation(self.source)
+
+    def read(self, edited: str) -> str:
+        return edited if self.show_words else restore_spoken_punctuation(self.source, edited)
+
+    def change_mode(self, edited: str, show_words: bool) -> str:
+        self.source = self.read(edited)
+        self.show_words = show_words
+        return self.display()
+
+
 class MissConfirmationWindow:
-    def __init__(self, root: tk.Tk, store: FailureRecordingStore, key: str, on_close: Callable[[], None]) -> None:
+    def __init__(
+        self, root: tk.Tk, store: FailureRecordingStore, key: str, on_close: Callable[[], None],
+        *, spoken_punctuation: bool = False,
+    ) -> None:
         from dosbox_voice.guided_ui import configure_guided_styles
         configure_guided_styles(root)
         self.store, self.key, self.on_close = store, key, on_close
         self.recording = store.load(key)
+        self.presentation = CorrectionReference(self.recording.transcript, spoken_punctuation=spoken_punctuation)
+        self.show_words = tk.BooleanVar(value=self.presentation.show_words)
         self.playing = False
         self.closed = False
         self.window = tk.Toplevel(root)
@@ -94,10 +154,16 @@ class MissConfirmationWindow:
         body.grid(sticky="nsew")
         body.columnconfigure(0, weight=1)
         ttk.Label(body, text="What did you actually say?", font=("Segoe UI", 13)).grid(row=0, column=0, sticky="w")
-        ttk.Label(body, text="Correct the raw recognition below. Audio is saved; voice input is paused.",
+        guidance = (
+            "Correct the words below. Spoken punctuation is shown as symbols; "
+            "use Show spoken words to edit commands. Audio is saved; voice input is paused."
+            if spoken_punctuation else
+            "Correct the raw recognition below. Audio is saved; voice input is paused."
+        )
+        ttk.Label(body, text=guidance,
                   wraplength=480).grid(row=1, column=0, sticky="w", pady=(6, 10))
         self.reference = tk.Text(body, width=48, height=4, wrap="word", font=("Segoe UI", 11), undo=True)
-        self.reference.insert("1.0", self.recording.transcript)
+        self.reference.insert("1.0", self.presentation.display())
         self.reference.grid(row=2, column=0, sticky="ew")
         buttons = ttk.Frame(body)
         buttons.grid(row=3, column=0, sticky="ew", pady=(12, 0))
@@ -105,20 +171,50 @@ class MissConfirmationWindow:
         ttk.Button(buttons, text="Save correction", style="Guide.Primary.TButton", command=lambda: review_action(self.window, self.save)).grid(row=0, column=1, padx=8)
         ttk.Button(buttons, text="Review later", style="Guide.Secondary.TButton", command=lambda: review_action(self.window, self.close)).grid(row=0, column=2)
         ttk.Label(body, text="Saving confirms the words; it does not train the model.", wraplength=480).grid(row=4, column=0, sticky="w", pady=(10, 0))
+        if spoken_punctuation:
+            ttk.Checkbutton(body, text="Show spoken words", variable=self.show_words,
+                            command=self.toggle_spoken_words).grid(row=5, column=0, sticky="w", pady=(6, 0))
         self.window.bind("<Escape>", lambda event: review_action(self.window, self.close))
         self.reference.bind("<Control-Return>", self.save_shortcut)
-        self.window.lift()
         self.window.update_idletasks()
         self.window.grab_set()
-        self.reference.focus_set()
+        self._activation_id: str | None = self.window.after_idle(self._activate)
+
+    def _activate(self) -> None:
+        self._activation_id = None
+        if self.closed:
+            return
+        try:
+            self.window.lift()
+            if sys.platform == "win32":
+                _activate_windows_dialog(self.window)
+            self.reference.focus_force()
+        except (tk.TclError, OSError) as exc:
+            logging.getLogger(__name__).exception("Could not activate miss confirmation")
+            messagebox.showerror(
+                "Miss confirmation", f"Could not bring the correction dialog to the foreground: {exc}",
+                parent=self.window,
+            )
 
     def listen(self) -> None:
         play_recording(self.recording)
         self.playing = True
 
     def save(self) -> None:
-        self.store.save(self.store.load(self.key), self.reference.get("1.0", "end-1c"))
+        reference = self.presentation.read(self.reference.get("1.0", "end-1c"))
+        self.store.save(self.store.load(self.key), reference)
         self.close()
+
+    def toggle_spoken_words(self) -> None:
+        text = review_action(self.window, lambda: self.presentation.change_mode(
+            self.reference.get("1.0", "end-1c"), self.show_words.get(),
+        ))
+        if text is None:
+            self.show_words.set(self.presentation.show_words)
+            return
+        self.reference.delete("1.0", "end")
+        self.reference.insert("1.0", text)
+        self.reference.edit_reset()
 
     def save_shortcut(self, event: tk.Event) -> str:
         review_action(self.window, self.save)
@@ -130,6 +226,9 @@ class MissConfirmationWindow:
         if self.playing:
             review_action(self.window, stop_recording_playback)
         self.closed = True
+        if self._activation_id is not None:
+            self.window.after_cancel(self._activation_id)
+            self._activation_id = None
         self.window.destroy()
         self.on_close()
 
@@ -137,6 +236,9 @@ class MissConfirmationWindow:
 class FailureReviewWindow:
     def __init__(self, root: tk.Tk, runtime: Any, store: FailureRecordingStore) -> None:
         self.runtime, self.store = runtime, store
+        self.spoken_punctuation = runtime.config.injection.spoken_punctuation
+        self.presentation = CorrectionReference("", spoken_punctuation=self.spoken_punctuation)
+        self.show_words = tk.BooleanVar(value=self.presentation.show_words)
         self.window = review_window(root, "Review speech failures")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.rowconfigure(1, weight=1, minsize=100)
@@ -167,6 +269,13 @@ class FailureReviewWindow:
         ttk.Label(form, text="What you actually said").grid(row=0, column=0, sticky="w")
         self.reference = tk.StringVar()
         ttk.Entry(form, textvariable=self.reference).grid(row=1, column=0, sticky="ew", pady=(4, 8))
+        self.spoken_words_control = ttk.Checkbutton(
+            form, text="Show spoken words (use this to edit punctuation commands)",
+            variable=self.show_words, command=self.toggle_spoken_words,
+        )
+        self.spoken_words_control.grid(row=2, column=0, sticky="w", pady=(0, 6))
+        if not self.spoken_punctuation:
+            self.spoken_words_control.grid_remove()
         self.diagnostics = tk.StringVar()
         self.details = tk.Text(self.window, height=3, wrap="word", state="disabled", font=("Segoe UI", 10))
         self.details.grid(row=3, column=0, sticky="ew", padx=12)
@@ -198,6 +307,14 @@ class FailureReviewWindow:
         ).grid(row=5, column=0, sticky="ew")
 
     def open(self) -> None:
+        enabled = self.runtime.config.injection.spoken_punctuation
+        if enabled != self.spoken_punctuation:
+            self.spoken_punctuation = enabled
+            self.show_words.set(not enabled)
+            if enabled:
+                self.spoken_words_control.grid()
+            else:
+                self.spoken_words_control.grid_remove()
         self._last = self.runtime.last_recording
         if self._last is not None and self._last.key is not None:
             self._last = self.store.load(self._last.key) if self._last.key in self.store.keys() else None
@@ -222,7 +339,8 @@ class FailureReviewWindow:
             data = self.store.metadata(key)
             latest = data["results"][-1] if data["results"] else None
             self.table.insert("", "end", iid=key, values=(
-                "FLAGGED - enter what you said" if data.get("needs_review", False) else data["reference"][:90],
+                "FLAGGED - enter what you said" if data.get("needs_review", False) else
+                (apply_spoken_punctuation(data["reference"]) if self.spoken_punctuation else data["reference"])[:90],
                 "Not reviewed" if data.get("needs_review", False) else word_error_label(data["reference"], data["transcript"], data["error"]),
                 "Not reviewed" if data.get("needs_review", False) else word_error_label(data["reference"], latest["transcript"], latest["error"]) if latest else "",
             ))
@@ -238,7 +356,10 @@ class FailureReviewWindow:
         if recording is None:
             return
         self.current, self._selected = recording, key
-        self.reference.set(recording.reference)
+        source = recording.reference or (recording.transcript if self.spoken_punctuation else "")
+        self.presentation = CorrectionReference(source, spoken_punctuation=self.spoken_punctuation)
+        self.presentation.show_words = self.show_words.get()
+        self.reference.set(self.presentation.display())
         self.diagnostics.set(recording_diagnostics(recording.clip))
         self.show_details()
 
@@ -268,12 +389,21 @@ class FailureReviewWindow:
     def save(self) -> None:
         if self.current is None:
             raise PreviewError("Choose a captured or saved recording first.")
-        key = self.store.save(self.current, self.reference.get())
+        key = self.store.save(self.current, self.presentation.read(self.reference.get()))
         self.current = self.store.load(key)
         self.refresh()
         self.table.selection_set(key)
         self.select()
         self.status.set("Correction saved locally. Original WAV is unchanged when editing its reference.")
+
+    def toggle_spoken_words(self) -> None:
+        text = review_action(self.window, lambda: self.presentation.change_mode(
+            self.reference.get(), self.show_words.get(),
+        ))
+        if text is None:
+            self.show_words.set(self.presentation.show_words)
+            return
+        self.reference.set(text)
 
     def listen(self) -> None:
         if self.current is None:

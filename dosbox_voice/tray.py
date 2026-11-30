@@ -762,7 +762,10 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             if not store.load(key).needs_review:
                 finish_miss_confirmation()
                 return
-            miss_confirmation = MissConfirmationWindow(root, store, key, finish_miss_confirmation)
+            miss_confirmation = MissConfirmationWindow(
+                root, store, key, finish_miss_confirmation,
+                spoken_punctuation=controller.config.injection.spoken_punctuation,
+            )
         except (FailureRecordingError, tk.TclError) as exc:
             finish_miss_confirmation()
             logging.getLogger(__name__).exception("Could not open miss confirmation")
@@ -882,17 +885,19 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         if force_dry_run:
             current_status += " (--dry-run override active)"
         previewing = controller.preview_mode.is_set() or controller.benchmark_active or view.testing
-        status_key = (current_status, controller.pause_event.is_set(), previewing)
+        buffering_ms = controller.config.audio.pre_record_ms if getattr(controller.current_app, "buffering", False) else 0
+        status_key = (current_status, controller.pause_event.is_set(), previewing, buffering_ms)
         if status_key != last_status:
             view.update_runtime(
                 controller.status if not controller.quitting else "Stopping",
                 paused=controller.pause_event.is_set(),
                 dry_run=controller.config.injection.dry_run, forced=force_dry_run,
                 testing=previewing,
+                buffering_ms=buffering_ms,
             )
             if controller.quitting:
                 status.set(current_status)
-            icon.title = f"DOSBox Voice - {current_status}"
+            icon.title = f"DOSBox Voice - {current_status}" + (f" - Microphone buffer on ({buffering_ms} ms)" if buffering_ms else "")
             if tray_ready.is_set():
                 icon.update_menu()
             last_status = status_key

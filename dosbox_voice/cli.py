@@ -7,6 +7,7 @@ from pathlib import Path
 
 from dosbox_voice import __version__
 from dosbox_voice.app import VoiceApp, validate_configured_mappings
+from dosbox_voice.audio import AudioError
 from dosbox_voice.configuration import ConfigError, load_config
 from dosbox_voice.hotkey import HotkeyError
 from dosbox_voice.injection import InjectionError
@@ -124,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             VoiceApp(config).run()
         else:
             run_tray(config, loaded.path, force_dry_run=args.dry_run)
-    except (HotkeyError, InjectionError, TranscriptionError, TrayError) as exc:
+    except (AudioError, HotkeyError, InjectionError, TranscriptionError, TrayError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     return 0
