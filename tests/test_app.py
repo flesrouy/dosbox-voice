@@ -82,6 +82,110 @@ def test_flag_last_utterance_retains_raw_audio_and_deduplicates(tmp_path, monkey
     assert np.allclose(recording.clip.samples, samples, atol=1 / 32768)
 
 
+@pytest.mark.parametrize("testing", [False, True])
+def test_spoken_punctuation_changes_keyboard_output_but_not_raw_recordings(testing):
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.mapping import TextAction
+
+    raw = "Why do you come here, question mark?"
+    typed, events = [], []
+    recorder = SimpleNamespace(recording=True)
+    def stop():
+        recorder.recording = False
+        return AudioClip(np.ones(8000), 16000, 0.5)
+    recorder.stop = stop
+    app = VoiceApp(
+        AppConfig(injection=InjectionConfig(press_enter=False, spoken_punctuation=True)),
+        recorder=recorder, transcriber=SimpleNamespace(transcribe=lambda samples: raw, raw_transcript=raw),
+        hotkey=SimpleNamespace(set_enabled=lambda enabled: None),
+        guard=SimpleNamespace(require_allowed=lambda: SimpleNamespace(executable="notepad.exe", pid=1)),
+        output=lambda text: None, on_preview=events.append,
+    )
+    app._injector = SimpleNamespace(inject=lambda actions, delay: typed.append(actions))
+    if testing:
+        app._preview_mode.set()
+    app._finish_recording()
+    expected = (TextAction("Why do you come here?"),)
+    if testing:
+        assert events[-1].preview.actions == expected
+        assert events[-1].preview.raw_text == raw and events[-1].preview.text == raw
+        assert typed == []
+    else:
+        assert typed == [expected]
+    assert app._last_recording.transcript == raw
+
+
+@pytest.mark.parametrize("press_enter", [False, True])
+@pytest.mark.parametrize("keep_final_period", [False, True])
+@pytest.mark.parametrize("testing", [False, True])
+def test_final_period_and_enter_are_independent_output_options(press_enter, keep_final_period, testing):
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.mapping import TextAction, KeyAction
+
+    raw = "A short phrase."
+    typed, events = [], []
+    recorder = SimpleNamespace(recording=True)
+    def stop():
+        recorder.recording = False
+        return AudioClip(np.ones(8000), 16000, 0.5)
+    recorder.stop = stop
+    app = VoiceApp(
+        AppConfig(injection=InjectionConfig(press_enter=press_enter, keep_final_period=keep_final_period)),
+        recorder=recorder, transcriber=SimpleNamespace(transcribe=lambda samples: raw, raw_transcript=raw),
+        hotkey=SimpleNamespace(set_enabled=lambda enabled: None),
+        guard=SimpleNamespace(require_allowed=lambda: SimpleNamespace(executable="notepad.exe", pid=1)),
+        output=lambda text: None, on_preview=events.append,
+    )
+    app._injector = SimpleNamespace(inject=lambda actions, delay: typed.append(actions))
+    if testing:
+        app._preview_mode.set()
+    app._finish_recording()
+    expected = (TextAction(raw if keep_final_period else raw[:-1]),)
+    if press_enter:
+        expected += (KeyAction("ENTER"),)
+    assert (events[-1].preview.actions if testing else typed[0]) == expected
+    assert app._last_recording.transcript == raw
+
+
+def test_spoken_punctuation_replay_preserves_recognition_and_formats_proposed_input():
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.mapping import TextAction
+
+    raw = "games forward slash saves."
+    app = VoiceApp(
+        AppConfig(injection=InjectionConfig(press_enter=False, spoken_punctuation=True, keep_final_period=False)),
+        recorder=FakeRecorder(),
+        transcriber=SimpleNamespace(transcribe=lambda samples, **kwargs: raw, raw_transcript=raw),
+        hotkey=SimpleNamespace(set_enabled=lambda enabled: None), output=lambda text: None,
+    )
+    app._preview_mode.set()
+    app._replay_recording(PreviewCommand("replay", clip=AudioClip(np.ones(8000), 16000, 0.5)))
+    assert app._latest_preview.text == raw and app._latest_preview.raw_text == raw
+    assert app._latest_preview.actions == (TextAction("games/saves"),)
+
+
+@pytest.mark.parametrize("explicit_submit", [False, True])
+def test_omitted_period_does_not_submit_empty_dictation_but_preserves_empty_shortcut(explicit_submit):
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.mapping import KeyAction
+
+    raw = "submit." if explicit_submit else "."
+    app = VoiceApp(
+        AppConfig(injection=InjectionConfig(keep_final_period=False),
+                  phrases={"submit": ""} if explicit_submit else {}),
+        recorder=FakeRecorder(),
+        transcriber=SimpleNamespace(transcribe=lambda samples, **kwargs: raw, raw_transcript=raw),
+        hotkey=SimpleNamespace(set_enabled=lambda enabled: None), output=lambda text: None,
+    )
+    app._preview_mode.set()
+    app._replay_recording(PreviewCommand("replay", clip=AudioClip(np.ones(8000), 16000, 0.5)))
+    assert app._latest_preview.actions == ((KeyAction("ENTER"),) if explicit_submit else ())
+
+
 def test_confirmation_pause_waits_for_capture_and_processing_and_rearms_hotkey():
     enabled = []
     recorder = SimpleNamespace(recording=True, start=lambda: pytest.fail("Confirmation must block new capture"))
@@ -154,6 +258,101 @@ def test_model_load_and_warm_finish_before_hotkey_install() -> None:
     assert next(i for i, line in enumerate(output) if "Loading local model" in line) < next(
         i for i, line in enumerate(output) if "ready" in line
     )
+
+
+def test_pre_record_lifecycle_releases_microphone_when_not_armed():
+    from dosbox_voice.configuration import AudioConfig
+
+    calls = []
+    recorder = SimpleNamespace(recording=False, buffering=False)
+
+    def buffering(enabled):
+        if recorder.buffering != enabled:
+            calls.append("buffer-on" if enabled else "buffer-off")
+        recorder.buffering = enabled
+
+    recorder.set_buffering = buffering
+    recorder.cancel = lambda: buffering(False)
+    phases = iter([
+        ("_pause_event", True, True), ("_pause_event", False, False),
+        ("_review_pause", True, True), ("_review_pause", False, False),
+        ("_automatic_recording", True, True), ("_automatic_recording", False, False),
+        ("_stop_event", True, True),
+    ])
+
+    def next_event(timeout):
+        attribute, value, expected_buffering = next(phases)
+        assert recorder.buffering == expected_buffering
+        event = getattr(app, attribute)
+        event.set() if value else event.clear()
+        return None
+
+    app = VoiceApp(
+        AppConfig(audio=AudioConfig(pre_record_enabled=True), injection=InjectionConfig(dry_run=True)),
+        recorder=recorder, transcriber=FakeTranscriber(calls),
+        hotkey=SimpleNamespace(
+            install=lambda: calls.append("install"), get=next_event,
+            set_enabled=lambda enabled: None, close=lambda: None,
+        ),
+        output=lambda text: None,
+    )
+    app.run()
+    assert calls[:4] == ["load", "warm", "buffer-on", "install"]
+    assert not recorder.buffering
+
+
+def test_pre_record_stops_during_transcription_and_does_not_rearm_if_paused():
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.configuration import AudioConfig
+
+    recorder = SimpleNamespace(recording=True, buffering=True)
+    def stop():
+        recorder.recording = False
+        return AudioClip(np.ones(4000), 16000, 0.25)
+    recorder.stop = stop
+    recorder.set_buffering = lambda enabled: setattr(recorder, "buffering", enabled)
+
+    def transcribe(samples):
+        assert not recorder.buffering
+        app._pause_event.set()
+        return "hello"
+
+    app = VoiceApp(
+        AppConfig(audio=AudioConfig(pre_record_enabled=True), injection=InjectionConfig(dry_run=True)),
+        recorder=recorder, transcriber=SimpleNamespace(transcribe=transcribe),
+        hotkey=SimpleNamespace(set_enabled=lambda enabled: None),
+        output=lambda text: None,
+    )
+    app._finish_recording()
+    assert not recorder.buffering
+    app._pause_event.clear()
+    app._sync_buffering()
+    assert recorder.buffering
+
+
+def test_pre_record_rearms_hotkey_only_after_resumed_capture_is_open():
+    from dosbox_voice.configuration import AudioConfig
+
+    enabled = []
+    recorder = SimpleNamespace(recording=False, buffering=False)
+
+    def open_buffer(active):
+        if active:
+            assert not enabled[-1]
+        recorder.buffering = active
+
+    recorder.set_buffering = open_buffer
+    app = VoiceApp(
+        AppConfig(audio=AudioConfig(pre_record_enabled=True)),
+        recorder=recorder, transcriber=SimpleNamespace(),
+        hotkey=SimpleNamespace(set_enabled=enabled.append), output=lambda text: None,
+    )
+    assert app.pause_for_review()
+    app.resume_after_review()
+    assert enabled[-1] is False
+    app._sync_buffering()
+    assert recorder.buffering and enabled[-1] is True
 
 
 @pytest.mark.parametrize(("model", "precision"), [("rumble", "float32"), ("moonshine-small", "int8")])
@@ -456,7 +655,7 @@ def test_explicit_preview_send_uses_existing_injector_and_saved_delay(preview_ap
     app, events, sent, _, _ = preview_app()
     preview = record_preview(app, events)
     app._handle_preview_command(PreviewCommand("send", preview))
-    assert sent == [(preview.actions, 25)]
+    assert sent == [(preview.actions, 30)]
     assert events[-1].state == "sent"
 
 

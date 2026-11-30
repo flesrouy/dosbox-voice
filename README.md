@@ -100,13 +100,88 @@ and compact spacing. It is capped and centered within the monitor's usable
 desktop area (excluding the taskbar); settings stack vertically when the
 window is narrow so labels and controls remain accessible.
 
+### End-of-recording output
+
+In **Typing**, **Keep final period** and **Submit after typing** are independent
+options. Defaults omit the final period and submit after typing, with a **30 ms**
+character delay. Enable the first to retain a single final recognizer-supplied
+`.` in free-form typing; disable the second to stop the automatic Enter/newline
+after each recording. **Save changes** to apply.
+Internal periods, ellipses, question/exclamation marks and raw recognition
+remain unchanged. Explicit punctuation and `<ENTER>` in phrase shortcuts still
+run because those are intentional commands, not automatic output.
+
+### Spoken punctuation
+
+Enable **Typing → Spoken punctuation**, then **Save changes**, to convert
+English punctuation names inside a recording. It is **on by default**.
+
+| Say | Type |
+| --- | --- |
+| question mark | `?` |
+| forward slash / slash | `/` |
+| backslash / back slash | `\` |
+| open parenthesis / open parentheses | `(` |
+| close parenthesis / close parentheses | `)` |
+
+For example, **"Why do you come here, question mark?"** types
+**"Why do you come here?"**, and **"games forward slash saves"** types
+**"games/saves"**. Slashes join adjacent path components; parentheses have no
+inner padding. Commands match whole words regardless of case. Repeated spoken
+commands remain repeated, allowing nested parentheses and double backslashes.
+Recognizer-added duplicate symbols and separator commas are cleaned up locally;
+sentence punctuation immediately after a final command is omitted so the
+recording ends with the requested symbol. Other punctuation is left unchanged.
+
+Whole-recording **Phrase shortcuts** take precedence. Enabled mode also converts
+literal mentions of these command names; turn it off when discussing the names
+instead of typing their symbols. This changes proposed/injected keyboard input
+only: raw recognition, saved correction audio and recognition scores are
+unchanged. Use **Speech model → Test** to compare **Heard (raw)** with
+**Proposed keyboard input** before sending. Disable **Typing → Submit after
+typing** when assembling text across several recordings.
+
+The miss-confirmation dialog and **Review misses** correction field show these
+commands as symbols while this option is enabled. Saving unchanged text confirms
+the original spoken words, not a false recognition error for "question mark".
+Word edits preserve the known spoken commands for scoring and training labels.
+Enable **Show spoken words** before changing/removing a punctuation command;
+the underlying raw recognition remains available in review details.
+
 ### Tune your setup
+
+If the first syllable is missing when you speak immediately after pressing the
+shortcut, open **Microphone** and enable **Pre-recording buffer**. Set
+**Pre-recording duration (ms)** between **50 and 2000** (default **300**), then
+**Save changes** to restart voice input with the new settings. It is off by
+default; turning it off preserves press-to-open, release-to-close capture.
+
+When enabled, the microphone captures while push-to-talk is armed, keeping only
+the most recent configured duration in a rolling RAM buffer. Pressing the
+shortcut prepends that audio to the utterance; older background audio is
+discarded, never transcribed or saved. **Windows shows the microphone as in use**
+while buffering, and the app header/tray tooltip identifies the active buffer.
+Background capture is stopped and its buffer discarded during pause, miss
+confirmation, transcription/replay, automated calibration, benchmark/model
+preparation and shutdown. Calibration and benchmark recordings still open the
+microphone for their own captures, but do not use pre-recording.
+
+Pre-recording explicitly uses **Windows WASAPI shared mode**, not exclusive
+capture, so other applications such as Teams can normally use the same
+microphone. Device/driver limitations can still affect sharing. Leave **Input
+device** blank to use the WASAPI default microphone; an explicit name/number must
+identify a WASAPI input. Unsupported devices fail visibly rather than silently
+opening an exclusive stream. Freshly armed capture cannot recover audio from
+before the microphone was opened, so allow the buffer to fill after resuming.
 
 While dictating into Notepad or another allowed application, press **F8** after
 a miss to flag the **last completed utterance**. Its audio, raw recognition and
 speech profile are saved locally; a tray notification confirms the save.
 In the desktop app, a confirmation dialog opens when recording/typing has finished.
-It is prefilled with the raw recognized text: correct it to what you actually said
+It comes to the foreground and focuses the correction text box once on opening,
+but does not stay above other windows. It is prefilled with the recognized
+text (known spoken punctuation is displayed as symbols when enabled):
+correct it to what you actually said
 and choose **Save correction**, or **Review later** to keep the clip unlabeled.
 Voice input is temporarily suspended while the dialog is open. Console mode
 keeps flagging usable without opening any UI.
@@ -682,6 +757,8 @@ suppress = true
 sample_rate = 16000
 device = ""
 minimum_seconds = 0.15
+pre_record_enabled = false
+pre_record_ms = 300
 
 [transcription]
 model = "tiny.en"
@@ -704,17 +781,27 @@ allowed_executables = [
 
 [injection]
 press_enter = true
-character_delay_ms = 25
+character_delay_ms = 30
 dry_run = false
+spoken_punctuation = true
+keep_final_period = false
 
 [phrases]
 inventory = "i<ENTER>"
 "look around" = "look<ENTER>"
-"quick save" = "<CTRL+s>"
+"open parenthesis" = "("
+"close parenthesis" = ")"
+"question mark" = "?"
+"forward slash" = "/"
+backslash = "\\\\"
 ```
 
 Phrase names are matched after case, whitespace, and trailing speech
 punctuation normalization. Unmatched speech is typed as free-form dictation.
+Newly created configuration files include the seven shortcuts above. Existing
+files and explicit saved typing values are not overwritten; omitted typing
+fields use the current defaults. An existing empty/custom phrase table stays
+empty/custom.
 Sequences support literal text and:
 
 - Named keys: `ENTER`, `ESC`, `TAB`, `BACKSPACE`, `DELETE`, `INSERT`, `HOME`,

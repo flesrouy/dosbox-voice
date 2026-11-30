@@ -19,7 +19,23 @@ def test_creates_and_loads_default_config(tmp_path: Path) -> None:
     assert loaded.config.transcription.vad_filter is False
     assert loaded.config.hotkey.combination == "f1"
     assert loaded.config.hotkey.suppress is True
-    assert loaded.config.injection.character_delay_ms == 25
+    assert loaded.config.injection.character_delay_ms == 30
+    assert loaded.config.injection.press_enter and loaded.config.injection.spoken_punctuation
+    assert not loaded.config.injection.keep_final_period
+    assert loaded.config.phrases == {
+        "inventory": "i<ENTER>",
+        "look around": "look<ENTER>",
+        "open parenthesis": "(",
+        "close parenthesis": ")",
+        "question mark": "?",
+        "forward slash": "/",
+        "backslash": r"\\",
+    }
+    from dosbox_voice.configuration import InjectionConfig
+    from dosbox_voice.mapping import CommandMapper, TextAction
+
+    assert loaded.config.injection == InjectionConfig()
+    assert CommandMapper(loaded.config.phrases).resolve("backslash.").actions == (TextAction("\\"),)
     assert loaded.config.target.allowed_executables == (
         "dosbox.exe",
         "dosbox-x.exe",
@@ -55,13 +71,18 @@ allowed_executables = ["CUSTOM.EXE", "custom.exe"]
 press_enter = false
 character_delay_ms = 0
 dry_run = true
+spoken_punctuation = false
+keep_final_period = true
 [phrases]
 map = "m<ENTER>"
 """,
         encoding="utf-8",
     )
 
-    config = load_config(path).config
+    original = path.read_bytes()
+    loaded = load_config(path)
+    config = loaded.config
+    assert not loaded.created and path.read_bytes() == original
 
     assert config.hotkey.combination == "f9"
     assert config.hotkey.suppress is False
@@ -71,10 +92,11 @@ map = "m<ENTER>"
     assert config.transcription.vad_filter is True
     assert config.target.allowed_executables == ("custom.exe",)
     assert config.injection.dry_run is True
+    assert not config.injection.spoken_punctuation and config.injection.keep_final_period
     assert config.phrases == {"map": "m<ENTER>"}
 
 
-@pytest.mark.parametrize(("saved_delay", "expected"), [(None, 25), (12, 12), (0, 0)])
+@pytest.mark.parametrize(("saved_delay", "expected"), [(None, 30), (25, 25), (12, 12), (0, 0)])
 def test_typing_delay_defaults_only_when_omitted(tmp_path: Path, saved_delay, expected) -> None:
     path = tmp_path / "config.toml"
     text = "[injection]\npress_enter = false\n"
@@ -99,6 +121,45 @@ def test_rejects_invalid_beam_size(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="beam_size"):
         load_config(path)
+
+
+def test_pre_record_is_opt_in_and_duration_is_configurable():
+    from dosbox_voice.configuration import parse_config_text
+
+    assert not parse_config_text("").audio.pre_record_enabled
+    config = parse_config_text("[audio]\npre_record_enabled=true\npre_record_ms=500\n")
+    assert config.audio.pre_record_enabled and config.audio.pre_record_ms == 500
+
+
+@pytest.mark.parametrize("setting", [
+    "pre_record_enabled=1", 'pre_record_enabled="true"',
+    "pre_record_ms=true", "pre_record_ms=49", "pre_record_ms=2001", "pre_record_ms=300.5",
+])
+def test_pre_record_settings_reject_invalid_types_and_durations(setting):
+    from dosbox_voice.configuration import parse_config_text
+
+    with pytest.raises(ConfigError, match="pre_record"):
+        parse_config_text("[audio]\n" + setting)
+
+
+def test_spoken_punctuation_defaults_on_and_requires_a_boolean():
+    from dosbox_voice.configuration import parse_config_text
+
+    assert parse_config_text("").injection.spoken_punctuation
+    assert not parse_config_text("[injection]\nspoken_punctuation=false").injection.spoken_punctuation
+    for value in ("1", '"yes"'):
+        with pytest.raises(ConfigError, match="spoken_punctuation"):
+            parse_config_text("[injection]\nspoken_punctuation=" + value)
+
+
+def test_final_period_defaults_off_and_requires_a_boolean():
+    from dosbox_voice.configuration import parse_config_text
+
+    assert not parse_config_text("").injection.keep_final_period
+    assert parse_config_text("[injection]\nkeep_final_period=true").injection.keep_final_period
+    for value in ("1", '"no"'):
+        with pytest.raises(ConfigError, match="keep_final_period"):
+            parse_config_text("[injection]\nkeep_final_period=" + value)
 
 
 def test_missing_config_without_create_is_explicit(tmp_path: Path) -> None:

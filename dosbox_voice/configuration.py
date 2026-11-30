@@ -18,6 +18,15 @@ class AudioConfig:
     sample_rate: int = 16_000
     device: str | int | None = None
     minimum_seconds: float = 0.15
+    pre_record_enabled: bool = False
+    pre_record_ms: int = 300
+
+
+def validate_audio_config(config: AudioConfig) -> None:
+    if not isinstance(config.pre_record_enabled, bool):
+        raise ConfigError("audio.pre_record_enabled must be a boolean")
+    if type(config.pre_record_ms) is not int or not 50 <= config.pre_record_ms <= 2000:
+        raise ConfigError("audio.pre_record_ms must be an integer between 50 and 2000 milliseconds")
 
 
 @dataclass(frozen=True)
@@ -83,8 +92,10 @@ class TargetConfig:
 @dataclass(frozen=True)
 class InjectionConfig:
     press_enter: bool = True
-    character_delay_ms: int = 25
+    character_delay_ms: int = 30
     dry_run: bool = False
+    spoken_punctuation: bool = True
+    keep_final_period: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +127,9 @@ flag_miss = "f8"
 sample_rate = 16000
 device = ""
 minimum_seconds = 0.15
+# Optional rolling RAM buffer; Windows reports the microphone in use while armed.
+pre_record_enabled = false
+pre_record_ms = 300
 
 [transcription]
 model = "tiny.en"
@@ -138,12 +152,20 @@ allowed_executables = [
 
 [injection]
 press_enter = true
-character_delay_ms = 25
+character_delay_ms = 30
 dry_run = false
+# Optional English punctuation commands inside an utterance; output only.
+spoken_punctuation = true
+keep_final_period = false
 
 [phrases]
 inventory = "i<ENTER>"
 "look around" = "look<ENTER>"
+"open parenthesis" = "("
+"close parenthesis" = ")"
+"question mark" = "?"
+"forward slash" = "/"
+backslash = "\\\\\\\\"
 """
 
 
@@ -206,6 +228,12 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
         audio_device is not None and not isinstance(audio_device, (str, int))
     ):
         raise ConfigError("audio.device must be a device name, device number, or empty")
+    audio_config = AudioConfig(
+        sample_rate, audio_device, minimum_seconds,
+        _boolean(audio, "pre_record_enabled", False),
+        _integer(audio, "pre_record_ms", 300, minimum=50),
+    )
+    validate_audio_config(audio_config)
 
     model = _string(transcription, "model", "tiny.en")
     stt_device = _string(transcription, "device", "cpu")
@@ -248,8 +276,10 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
     allowed = tuple(dict.fromkeys(item.strip().casefold() for item in allowed_raw))
 
     press_enter = _boolean(injection, "press_enter", True)
-    delay = _integer(injection, "character_delay_ms", 25, minimum=0)
+    delay = _integer(injection, "character_delay_ms", 30, minimum=0)
     dry_run = _boolean(injection, "dry_run", False)
+    spoken_punctuation = _boolean(injection, "spoken_punctuation", True)
+    keep_final_period = _boolean(injection, "keep_final_period", False)
 
     phrase_map: dict[str, str] = {}
     for phrase, sequence in phrases.items():
@@ -260,11 +290,11 @@ def _parse_config(raw: dict[str, Any]) -> AppConfig:
         phrase_map[phrase] = sequence
 
     return AppConfig(
-        audio=AudioConfig(sample_rate, audio_device, minimum_seconds),
+        audio=audio_config,
         transcription=profile,
         hotkey=HotkeyConfig(combination, suppress, flag_miss),
         target=TargetConfig(allowed),
-        injection=InjectionConfig(press_enter, delay, dry_run),
+        injection=InjectionConfig(press_enter, delay, dry_run, spoken_punctuation, keep_final_period),
         phrases=phrase_map,
     )
 

@@ -100,7 +100,10 @@ class VoiceApp:
         self._transcriber = transcriber or create_transcriber(
             config.transcription, sample_rate=config.audio.sample_rate,
         )
-        self._mapper = CommandMapper(config.phrases)
+        self._mapper = CommandMapper(
+            config.phrases, spoken_punctuation=config.injection.spoken_punctuation,
+            keep_final_period=config.injection.keep_final_period,
+        )
         self._guard = guard or TargetGuard(config.target.allowed_executables)
         self._injector_factory = injector_factory
         self._injector: KeyboardInjector | None = None
@@ -147,6 +150,7 @@ class VoiceApp:
                         except AudioError as exc:
                             self._output(f"ERROR: {exc}")
                     self._output("Paused." if paused else "Resumed.")
+                self._sync_buffering()
                 try:
                     command = self._preview_commands.get_nowait()
                 except Empty:
@@ -203,7 +207,31 @@ class VoiceApp:
             self._injector = self._injector_factory()
         if self._input_blocked():
             self._hotkey.set_enabled(False)
+        self._sync_buffering()
         self._hotkey.install()
+
+    @property
+    def buffering(self) -> bool:
+        return self._config.audio.pre_record_enabled and self._recorder.buffering
+
+    def _sync_buffering(self, enabled: bool | None = None) -> None:
+        if not self._config.audio.pre_record_enabled:
+            return
+        with self._capture_lock:
+            if enabled is None:
+                enabled = not self._input_blocked() and not self._automatic_recording.is_set() and not self._processing
+            if enabled and self._recorder.recording:
+                return
+            previous = self._recorder.buffering
+            self._recorder.set_buffering(enabled)
+            if previous != self._recorder.buffering:
+                self._hotkey.set_enabled(self._hotkey_allowed())
+                self._output(
+                    f"Microphone pre-recording buffer active: {self._config.audio.pre_record_ms} ms in RAM; "
+                    "Windows microphone in use, WASAPI shared mode."
+                    if self._recorder.buffering else
+                    "Microphone pre-recording buffer off; background audio discarded."
+                )
 
     def _start_recording(self) -> None:
         with self._capture_lock:
@@ -266,6 +294,7 @@ class VoiceApp:
         review_clip, raw_transcript, review_error = None, "", ""
         try:
             clip = self._recorder.stop()
+            self._sync_buffering(False)
             import numpy as np
 
             review_clip = AudioClip(
@@ -301,7 +330,7 @@ class VoiceApp:
 
             result = self._mapper.resolve(transcript)
             actions = result.actions if transcript else ()
-            if transcript and self._config.injection.press_enter:
+            if transcript and self._config.injection.press_enter and (actions or result.matched_phrase is not None):
                 actions = append_enter_if_missing(actions)
             if result.matched_phrase is not None:
                 self._output(f"Phrase mapping: {result.matched_phrase!r}")
@@ -350,6 +379,7 @@ class VoiceApp:
                 self._last_recording = FailureRecording(review_clip, raw_transcript, self._config.transcription, review_error)
                 self._on_recording(review_clip, raw_transcript, review_error)
             self._hotkey.set_enabled(self._hotkey_allowed())
+            self._sync_buffering()
 
     def recording_snapshot(self) -> AudioClip:
         samples = self._recorder.snapshot()
@@ -363,6 +393,7 @@ class VoiceApp:
             return
         self._hotkey.set_enabled(False)
         try:
+            self._sync_buffering(False)
             self._latest_preview = None
             self._on_preview(PreviewEvent("transcribing", "Replaying locally; no keys sent.", tag=command.tag))
             started = self._clock()
@@ -374,7 +405,7 @@ class VoiceApp:
                 return
             result = self._mapper.resolve(text)
             actions = result.actions if text else ()
-            if text and self._config.injection.press_enter:
+            if text and self._config.injection.press_enter and (actions or result.matched_phrase is not None):
                 actions = append_enter_if_missing(actions)
             preview = SpeechPreview(
                 text, result.matched_phrase, actions, command.clip.duration_seconds, elapsed,
@@ -390,12 +421,16 @@ class VoiceApp:
                 self._on_preview(PreviewEvent("error", str(exc), tag=command.tag))
         finally:
             self._hotkey.set_enabled(self._hotkey_allowed())
+            self._sync_buffering()
 
     def _input_blocked(self) -> bool:
         return self._stop_event.is_set() or self._pause_event.is_set() or self._review_pause.is_set()
 
     def _hotkey_allowed(self) -> bool:
-        return not self._input_blocked() and not self._automatic_recording.is_set()
+        return (
+            not self._input_blocked() and not self._automatic_recording.is_set()
+            and (not self._config.audio.pre_record_enabled or self._recorder.buffering)
+        )
 
     def _handle_preview_command(self, command: PreviewCommand) -> None:
         try:
@@ -476,6 +511,9 @@ class VoiceApp:
 
 def validate_configured_mappings(config: AppConfig) -> None:
     try:
-        CommandMapper(config.phrases)
+        CommandMapper(
+            config.phrases, spoken_punctuation=config.injection.spoken_punctuation,
+            keep_final_period=config.injection.keep_final_period,
+        )
     except SequenceParseError:
         raise

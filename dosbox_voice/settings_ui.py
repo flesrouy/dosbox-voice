@@ -28,9 +28,11 @@ FIELD_COPY = {
     ("hotkey", "combination"): ("Recording shortcut", "Use a key such as f1, or a combination such as ctrl+alt+space."),
     ("hotkey", "suppress"): ("Keep the shortcut out of the game", "Block the shortcut's normal key event. Supports a single key only."),
     ("hotkey", "flag_miss"): ("Flag last utterance as a miss", "Press f8 after a miss to save its audio for review. Use a different single key, or leave blank to disable. No training starts."),
-    ("audio", "device"): ("Input device", "Leave blank for the Windows default. Otherwise enter a device name or number."),
+    ("audio", "device"): ("Input device", "Leave blank for the Windows default. Otherwise enter a device name or number. Pre-recording uses the WASAPI default when blank; an explicit device must be a WASAPI input."),
     ("audio", "sample_rate"): ("Sample rate (Hz)", "16,000 Hz is recommended for speech recognition."),
     ("audio", "minimum_seconds"): ("Minimum recording (seconds)", "Clips shorter than this are discarded. Default: 0.15."),
+    ("audio", "pre_record_enabled"): ("Pre-recording buffer", "Optional: keep recent audio in RAM before pressing the shortcut. Windows shows the microphone in use while armed. Shared mode allows other apps to use it. Pausing releases the microphone. Save to apply."),
+    ("audio", "pre_record_ms"): ("Pre-recording duration (ms)", "Keep the last 50–2000 milliseconds before the shortcut. Default: 300. Older background audio is discarded, never transcribed or saved."),
     ("transcription", "model"): ("Speech model", "Whisper: tiny.en/base.en/small.en. rumble: Rumble-2-Flash. moonshine-small: Moonshine English Small Streaming. Alternatives use fixed CPU/English settings; Whisper-only controls are disabled."),
     ("transcription", "device"): ("Processing device", "Use cpu for compatibility, or cuda with a supported NVIDIA GPU."),
     ("transcription", "compute_type"): ("Compute precision", "Whisper CPU: int8 recommended. Rumble: float32. Moonshine: native quantized (int8)."),
@@ -41,12 +43,15 @@ FIELD_COPY = {
     ("transcription", "use_corrections"): ("Use learned command corrections", "Optional for every model. Exact learned misrecognitions are rewritten; free-form dictation can be affected. Ambiguous corrections are skipped. This does not train model weights."),
     ("transcription", "rumble_adapter"): ("Trained Rumble version", "Validated local LoRA identifier from Calibration. Blank restores original Rumble. Changing versions isolates calibration/corrections; save to restart."),
     ("target", "allowed_executables"): ("Allowed executable filenames", "One executable filename per line. Exact filenames only; no wildcards or partial matches."),
-    ("injection", "press_enter"): ("Submit after typing", "Append Enter unless the command already ends with an Enter key."),
-    ("injection", "character_delay_ms"): ("Delay between characters (ms)", "Increase this if your emulator misses keystrokes. Default: 25."),
+    ("injection", "press_enter"): ("Submit after typing", "Append Enter (newline/submit) unless the command already ends with Enter. Disable for no automatic newline; explicit Enter in phrase shortcuts still runs."),
+    ("injection", "keep_final_period"): ("Keep final period", "Keep a single final period from speech recognition in free-form typing. Disable to omit it. Other punctuation, ellipses and explicit phrase shortcuts are unchanged. Save to apply."),
+    ("injection", "character_delay_ms"): ("Delay between characters (ms)", "Increase this if your emulator misses keystrokes. Default: 30."),
     ("injection", "dry_run"): ("Preview without typing", "Recognize speech and show the result without sending keyboard input."),
+    ("injection", "spoken_punctuation"): ("Spoken punctuation", "Optional English commands inside a recording: question mark, forward slash, backslash, open/close parenthesis. Names become symbols, including literal mentions. Whole-recording phrase shortcuts take precedence. Save to apply."),
 }
 
 SUGGESTIONS = {
+    ("audio", "pre_record_ms"): ("100", "250", "300", "500", "1000", "2000"),
     ("hotkey", "combination"): ("f1", "f9", "ctrl+alt+space"),
     ("transcription", "model"): ("tiny.en", "base.en", "small.en", "tiny", "base", "small", "rumble", "moonshine-small"),
     ("transcription", "device"): ("cpu", "cuda", "auto"),
@@ -327,6 +332,8 @@ class SettingsView:
         self._previous_model = config.transcription.model
         self._configure_model_controls()
         self.variables[("transcription", "model")].trace_add("write", self._configure_model_controls)
+        self._configure_buffer_controls()
+        self.variables[("audio", "pre_record_enabled")].trace_add("write", self._configure_buffer_controls)
         self.phrases.bind("<<Modified>>", self._text_modified)
         self.notebook.bind("<<NotebookTabChanged>>", self._sync_navigation)
         self.speech_notebook.bind("<<NotebookTabChanged>>", self._sync_navigation)
@@ -533,6 +540,9 @@ class SettingsView:
             nonlocal last_layout
             canvas = card.master
             if isinstance(canvas, tk.Canvas):
+                # Unmapped pages have no constrained width; reflowing them can oscillate.
+                if canvas.winfo_width() <= 1:
+                    return
                 self._schedule_scrollregion(canvas)
             stacked = isinstance(widget, tk.Text) or event.width < widget.winfo_reqwidth() + title_width + 64
             wrap = max(140, event.width - (32 if stacked else widget.winfo_reqwidth() + 64))
@@ -639,6 +649,11 @@ class SettingsView:
                 ["disabled"] if alternative else ["!disabled"],
             )
         self._alternate_selected = alternative
+
+    def _configure_buffer_controls(self, *args: Any) -> None:
+        self.controls[("audio", "pre_record_ms")].state(
+            ["!disabled"] if self.get_value("audio", "pre_record_enabled") else ["disabled"],
+        )
 
     def select(self, section: str) -> None:
         if section in ("test", "calibration"):
@@ -769,6 +784,10 @@ class SettingsView:
             text += f"Vocabulary hints: {config.transcription.context}\n\n"
         if config.transcription.use_corrections:
             text += "Learned corrections enabled; raw recognition is shown separately.\n\n"
+        if config.injection.spoken_punctuation:
+            text += "Spoken punctuation enabled: applied to proposed keyboard input only, not raw recognition or scores.\n\n"
+        if not config.injection.keep_final_period:
+            text += "Final period omitted from free-form keyboard input; raw recognition and scores are unchanged.\n\n"
         summary = "" if state == "result" else f"{message}\n\n"
         if preview is not None:
             raw = preview.raw_text if preview.raw_text is not None else preview.text
@@ -818,13 +837,16 @@ class SettingsView:
                 self.test_output.tag_add("heading", index, f"{index} + {len(heading)} chars")
         self.test_output.configure(state="disabled")
 
-    def update_runtime(self, status: str, *, paused: bool, dry_run: bool, forced: bool, testing: bool = False) -> None:
+    def update_runtime(self, status: str, *, paused: bool, dry_run: bool, forced: bool, testing: bool = False, buffering_ms: int = 0) -> None:
         self.status.set(status)
         self.status_label.configure(style=f"{status}.Status.TLabel" if status in ("Ready", "Paused", "Error") else "Status.TLabel")
         self.pause_button.configure(text="Resume" if paused else "Pause")
-        self.mode.configure(style="PreviewMode.TLabel" if testing or dry_run else "LiveMode.TLabel", text=(
+        mode = (
             "TEST  /  No automatic keyboard input" if testing else
             "DRY RUN  /  Keyboard input disabled for this launch" if forced else
             "DRY RUN  /  Preview only; no keyboard input" if dry_run else
             "LIVE  /  Keyboard input enabled for allowed applications"
-        ))
+        )
+        if buffering_ms:
+            mode += f"  /  MIC BUFFER ON: {buffering_ms} ms (Windows microphone in use)"
+        self.mode.configure(style="PreviewMode.TLabel" if testing or dry_run else "LiveMode.TLabel", text=mode)

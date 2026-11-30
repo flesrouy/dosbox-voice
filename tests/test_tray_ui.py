@@ -34,6 +34,51 @@ def wait_for_model_availability(root, benchmark):
     assert benchmark._availability_future is None
 
 
+@pytest.mark.parametrize("activated", [True, False])
+def test_windows_miss_activation_detaches_foreground_thread(monkeypatch, activated):
+    import ctypes
+    import tkinter as tk
+    from unittest.mock import Mock, call
+    from dosbox_voice.review_ui import _activate_windows_dialog
+
+    user32 = SimpleNamespace(
+        SetForegroundWindow=Mock(side_effect=[False, activated]),
+        GetForegroundWindow=Mock(return_value=5678),
+        GetWindowThreadProcessId=Mock(return_value=20),
+        AttachThreadInput=Mock(return_value=True),
+    )
+    kernel32 = SimpleNamespace(GetCurrentThreadId=Mock(return_value=10))
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(side_effect=[user32, kernel32]), raising=False)
+    window = SimpleNamespace(wm_frame=lambda: "0x1234")
+    if activated:
+        _activate_windows_dialog(window)
+    else:
+        with pytest.raises(tk.TclError, match="did not bring"):
+            _activate_windows_dialog(window)
+    assert user32.AttachThreadInput.call_args_list == [call(10, 20, True), call(10, 20, False)]
+
+
+def test_miss_activation_failure_is_reported_without_closing_dialog(monkeypatch, caplog):
+    from unittest.mock import Mock
+    from dosbox_voice import review_ui
+
+    monkeypatch.setattr(review_ui, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(review_ui, "_activate_windows_dialog", Mock(side_effect=OSError("activation denied")))
+    report = Mock()
+    monkeypatch.setattr(review_ui.messagebox, "showerror", report)
+    dialog = review_ui.MissConfirmationWindow.__new__(review_ui.MissConfirmationWindow)
+    dialog.closed = False
+    dialog.window = Mock()
+    dialog.reference = Mock()
+    dialog._activation_id = "pending"
+    dialog._activate()
+    assert not dialog.closed
+    assert "Could not activate miss confirmation" in caplog.text
+    assert "activation denied" in report.call_args.args[1]
+    assert report.call_args.kwargs["parent"] is dialog.window
+    dialog.reference.focus_force.assert_not_called()
+
+
 @pytest.mark.skipif(
     sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
     reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
@@ -253,19 +298,21 @@ def test_speech_pages_share_chrome_and_activate_without_slow_repainting(tmp_path
     sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
     reason="Opt-in Windows desktop test",
 )
-def test_flagged_miss_review_confirms_reference_without_copying_audio(tmp_path, request):
+@pytest.mark.parametrize("spoken_punctuation", [False, True])
+def test_flagged_miss_review_confirms_reference_without_copying_audio(tmp_path, request, spoken_punctuation):
     if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
         run_isolated_desktop_case(request.node.nodeid)
         return
     import tkinter as tk
     import numpy as np
     from dosbox_voice.audio import AudioClip
+    from dosbox_voice.configuration import InjectionConfig
     from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingStore
     from dosbox_voice.review_ui import FailureReviewWindow
     from dosbox_voice.tray import RuntimeController
 
     store = FailureRecordingStore(tmp_path / "recordings")
-    runtime = RuntimeController(AppConfig())
+    runtime = RuntimeController(AppConfig(injection=InjectionConfig(spoken_punctuation=spoken_punctuation)))
     key = store.save(FailureRecording(AudioClip(np.full(8000, 0.1), 16000, 0.5),
                                      "open damage gate", runtime.config.transcription), "", needs_review=True)
     runtime.last_recording = store.load(key)
@@ -275,7 +322,8 @@ def test_flagged_miss_review_confirms_reference_without_copying_audio(tmp_path, 
         window = FailureReviewWindow(root, runtime, store)
         window.open()
         root.update()
-        assert window.reference.get() == ""
+        assert window.reference.get() == ("open damage gate" if spoken_punctuation else "")
+        assert store.load(key).needs_review
         assert "FLAGGED" in window.table.item(key, "values")[0]
         window.reference.set("open the damaged gate")
         window.save()
@@ -285,6 +333,83 @@ def test_flagged_miss_review_confirms_reference_without_copying_audio(tmp_path, 
         assert not window.current.needs_review
         assert store.keys() == [key] and (store.root / f"{key}.wav").read_bytes() == audio
         window.close()
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Opt-in Windows desktop test",
+)
+@pytest.mark.parametrize("edit_words", [False, True])
+def test_correction_fields_show_punctuation_and_preserve_spoken_labels(tmp_path, request, edit_words):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.configuration import InjectionConfig
+    from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingStore
+    from dosbox_voice.mapping import SequenceParseError
+    from dosbox_voice.review_ui import FailureReviewWindow, MissConfirmationWindow
+    from dosbox_voice.tray import RuntimeController
+
+    raw = "Why have you come here to question Mark?"
+    config = AppConfig(injection=InjectionConfig(spoken_punctuation=True))
+    store = FailureRecordingStore(tmp_path / "recordings")
+    key = store.save(
+        FailureRecording(AudioClip(np.full(8000, 0.1), 16000, 0.5), raw, config.transcription),
+        "", needs_review=True,
+    )
+    audio = (store.root / f"{key}.wav").read_bytes()
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        dialog = MissConfirmationWindow(root, store, key, lambda: None, spoken_punctuation=True)
+        root.update()
+        assert dialog.reference.get("1.0", "end-1c") == "Why have you come here to?"
+        if edit_words:
+            dialog.reference.delete("1.0", "end")
+            dialog.reference.insert("1.0", "Why have you come here to/")
+            with pytest.raises(SequenceParseError, match="Show spoken words"):
+                dialog.save()
+            assert store.load(key).needs_review and not dialog.closed
+            dialog.reference.delete("1.0", "end")
+            dialog.reference.insert("1.0", "Why have they come here to?")
+        dialog.save()
+        recording = store.load(key)
+        assert recording.transcript == raw
+        assert recording.reference == ("Why have they come here to question Mark" if edit_words else raw)
+        assert not recording.needs_review
+
+        runtime = RuntimeController(config)
+        runtime.last_recording = recording
+        review = FailureReviewWindow(root, runtime, store)
+        review.open()
+        root.update()
+        assert "question Mark" not in review.reference.get()
+        assert review.reference.get().endswith("to?")
+        review.show_words.set(True)
+        review.toggle_spoken_words()
+        assert "question Mark" in review.reference.get()
+        review.reference.set(review.reference.get().replace("question Mark", "forward slash"))
+        review.save()
+        review.show_words.set(False)
+        review.toggle_spoken_words()
+        assert review.reference.get().endswith("to/")
+        assert store.load(key).transcript == raw
+        assert "forward slash" in store.load(key).reference
+        assert (store.root / f"{key}.wav").read_bytes() == audio
+        review.close()
+        runtime.config = AppConfig(injection=InjectionConfig(spoken_punctuation=False))
+        review.open()
+        assert "forward slash" in review.reference.get()
+        review.close()
+        runtime.config = config
+        review.open()
+        assert review.reference.get().endswith("to/")
+        review.close()
     finally:
         root.destroy()
 
@@ -311,6 +436,8 @@ def test_miss_confirmation_prefills_raw_text_and_keeps_deferred_clips_unreviewed
     closed = []
     root = tk.Tk()
     root.withdraw()
+    callback_errors = []
+    root.report_callback_exception = lambda kind, error, tb: callback_errors.append(error)
     try:
         root.tk.call("tk", "scaling", 1.8)
         dialog = MissConfirmationWindow(root, store, key, lambda: closed.append(key))
@@ -331,7 +458,185 @@ def test_miss_confirmation_prefills_raw_text_and_keeps_deferred_clips_unreviewed
         assert store.load(second).needs_review
         deferred = MissConfirmationWindow(root, store, second, lambda: closed.append(second))
         deferred.close()
+        root.update()
+        assert callback_errors == []
         assert store.load(second).reference == "" and store.load(second).needs_review
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Opt-in Windows desktop test",
+)
+@pytest.mark.parametrize("settings_visible", [False, True])
+def test_miss_confirmation_activates_once_over_another_application(tmp_path, request, settings_visible):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import ctypes
+    import time
+    import tkinter as tk
+    from ctypes import wintypes
+
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingStore
+    from dosbox_voice.review_ui import MissConfirmationWindow
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.argtypes = ()
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    root = tk.Tk()
+    if not settings_visible:
+        root.withdraw()
+    root.update()
+    competitor = subprocess.Popen(
+        [sys.executable, "-c",
+         "import tkinter as tk; root = tk.Tk(); root.title('Correction focus test competitor'); "
+         "root.update(); root.lift(); root.focus_force(); "
+         "print(root.wm_frame(), flush=True); root.after(25000, root.destroy); root.mainloop()"],
+        stdout=subprocess.PIPE, text=True,
+    )
+    dialog = None
+    try:
+        assert competitor.stdout is not None
+        competitor_hwnd = int(competitor.stdout.readline().strip(), 16)
+
+        def wait_for_foreground(hwnd):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                root.update()
+                if user32.GetForegroundWindow() == hwnd:
+                    break
+                time.sleep(0.01)
+            assert user32.GetForegroundWindow() == hwnd, (
+                user32.GetForegroundWindow(), hwnd, root.wm_frame(), root.focus_get(),
+            )
+
+        wait_for_foreground(competitor_hwnd)
+        store = FailureRecordingStore(tmp_path / "recordings")
+        clip = AudioClip(np.full(8000, 0.1), 16000, 0.5)
+        key = store.save(
+            FailureRecording(clip, "open the gate", AppConfig().transcription), "", needs_review=True,
+        )
+        dialog = MissConfirmationWindow(root, store, key, lambda: None)
+        root.update()
+        wait_for_foreground(int(dialog.window.wm_frame(), 16))
+        assert dialog.window.focus_get() == dialog.reference
+        assert not dialog.window.attributes("-topmost")
+        assert root.state() == ("normal" if settings_visible else "withdrawn")
+        assert user32.SetForegroundWindow(competitor_hwnd)
+        wait_for_foreground(competitor_hwnd)
+        for _ in range(10):
+            root.update()
+            time.sleep(0.01)
+        assert user32.GetForegroundWindow() == competitor_hwnd
+        assert not dialog.window.attributes("-topmost")
+    finally:
+        if dialog is not None:
+            dialog.close()
+        competitor.terminate()
+        competitor.wait(timeout=5)
+        if competitor.stdout is not None:
+            competitor.stdout.close()
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Opt-in Windows desktop test",
+)
+def test_microphone_pre_record_controls_and_active_indicator(tmp_path, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    from dosbox_voice.settings_ui import SettingsView
+
+    root = tk.Tk()
+    try:
+        view = SettingsView(root, AppConfig(), tmp_path / "config.toml", force_dry_run=True)
+        view.mark_saved()
+        view.select("audio")
+        root.update()
+        duration = view.controls[("audio", "pre_record_ms")]
+        assert not view.get_value("audio", "pre_record_enabled")
+        assert duration.instate(["disabled"])
+        view.set_value("audio", "pre_record_enabled", True)
+        view.set_value("audio", "pre_record_ms", 500)
+        assert duration.instate(["!disabled"]) and view.dirty
+        view.set_value("audio", "pre_record_enabled", False)
+        assert duration.instate(["disabled"])
+        view.set_value("audio", "pre_record_enabled", True)
+        assert str(view.get_value("audio", "pre_record_ms")) == "500"
+        view.update_runtime("Ready", paused=False, dry_run=True, forced=True, buffering_ms=500)
+        assert "MIC BUFFER ON: 500 ms" in view.mode.cget("text")
+        view.update_runtime("Paused", paused=True, dry_run=True, forced=True)
+        assert "MIC BUFFER ON" not in view.mode.cget("text")
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Opt-in Windows desktop test",
+)
+def test_spoken_punctuation_control_and_raw_preview(tmp_path, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import tkinter as tk
+    from dosbox_voice.app import SpeechPreview
+    from dosbox_voice.configuration import InjectionConfig
+    from dosbox_voice.mapping import TextAction
+    from dosbox_voice.settings_ui import SettingsView
+
+    root = tk.Tk()
+    try:
+        view = SettingsView(root, AppConfig(), tmp_path / "config.toml", force_dry_run=False)
+        view.mark_saved()
+        view.select("injection")
+        root.update()
+        assert view.get_value("injection", "spoken_punctuation")
+        control = view.controls[("injection", "spoken_punctuation")]
+        assert control.master.grid_slaves(row=0, column=0)[0].cget("text") == "Spoken punctuation"
+        control.invoke()
+        assert view.dirty and not view.get_value("injection", "spoken_punctuation")
+        control.invoke()
+        assert view.get_value("injection", "spoken_punctuation")
+        assert not view.get_value("injection", "keep_final_period")
+        assert view.get_value("injection", "press_enter")
+        assert str(view.get_value("injection", "character_delay_ms")) == "30"
+        view.controls[("injection", "keep_final_period")].invoke()
+        assert view.get_value("injection", "keep_final_period")
+        view.controls[("injection", "keep_final_period")].invoke()
+        view.controls[("injection", "press_enter")].invoke()
+        assert not view.get_value("injection", "press_enter")
+        config = AppConfig(injection=InjectionConfig(
+            spoken_punctuation=True, keep_final_period=False, press_enter=False,
+        ))
+        raw = "Why do you come here, question mark?"
+        preview = SpeechPreview(raw, None, (TextAction("Why do you come here?"),), 0.5, 0.1, raw)
+        view.select("test")
+        view.update_test(config, state="result", message="Preview ready", preview=preview,
+                         ready=True, pending_send=False)
+        root.update()
+        content = view.test_output.get("1.0", "end")
+        assert "Heard (raw):\n" + raw in content
+        assert "Proposed keyboard input:\n'Why do you come here?'" in content
+        view._toggle_test_details()
+        assert "Spoken punctuation enabled:" in view.test_output.get("1.0", "end")
+        raw = "A short phrase."
+        preview = SpeechPreview(raw, None, (TextAction("A short phrase"),), 0.5, 0.1, raw)
+        view.update_test(config, state="result", message="Preview ready", preview=preview,
+                         ready=True, pending_send=False)
+        content = view.test_output.get("1.0", "end")
+        assert "Heard (raw):\nA short phrase." in content
+        assert "Proposed keyboard input:\n'A short phrase'" in content
+        assert "<ENTER>" not in content and "Final period omitted" in content
     finally:
         root.destroy()
 

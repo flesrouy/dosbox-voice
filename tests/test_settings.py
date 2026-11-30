@@ -15,8 +15,11 @@ def test_settings_round_trip_preserves_comments_and_unknown_tables(tmp_path: Pat
     text, config = build_settings_text(
         original,
         {
-            "audio": {"device": 2},
-            "injection": {"dry_run": True, "character_delay_ms": 24},
+            "audio": {"device": 2, "pre_record_enabled": True, "pre_record_ms": 500},
+            "injection": {
+                "dry_run": True, "character_delay_ms": 24, "spoken_punctuation": True,
+                "keep_final_period": False, "press_enter": False,
+            },
             "target": {"allowed_executables": ["notepad.exe"]},
         },
         '"say hello" = "hello<ENTER>"\n',
@@ -27,7 +30,10 @@ def test_settings_round_trip_preserves_comments_and_unknown_tables(tmp_path: Pat
     assert '[custom]\nlabel = "keep me"' in text
     assert config == load_config(path).config
     assert config.audio.device == 2
+    assert config.audio.pre_record_enabled and config.audio.pre_record_ms == 500
     assert config.injection.dry_run is True
+    assert config.injection.spoken_punctuation
+    assert not config.injection.keep_final_period and not config.injection.press_enter
     assert config.phrases == {"say hello": "hello<ENTER>"}
     assert list(tmp_path.glob("*.tmp")) == []
 
@@ -38,6 +44,7 @@ def test_settings_round_trip_preserves_comments_and_unknown_tables(tmp_path: Pat
         ({"transcription": {"beam_size": 0}}, "", ConfigError),
         ({"target": {"allowed_executables": []}}, "", ConfigError),
         ({"audio": {"minimum_seconds": float("nan")}}, "", ConfigError),
+        ({"audio": {"pre_record_ms": 2001}}, "", ConfigError),
         ({"hotkey": {"combination": "ctrl+alt+space"}}, "", HotkeyError),
         ({}, '"oops" = "<INVALID_KEY>"', SequenceParseError),
         ({}, '"bad" = ', ConfigError),
