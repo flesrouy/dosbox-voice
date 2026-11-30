@@ -12,6 +12,22 @@ from typing import TextIO
 from dosbox_voice import cli
 
 
+class LoggedConsole:
+    def __init__(self, console: TextIO, log: TextIO) -> None:
+        self.console, self.log = console, log
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+    def write(self, text: str) -> int:
+        self.log.write(text)
+        return self.console.write(text)
+
+    def flush(self) -> None:
+        self.log.flush()
+        self.console.flush()
+
+
 def desktop_log_path() -> Path:
     root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
     return root / "dosbox-voice" / "application.log"
@@ -35,6 +51,10 @@ def open_console(stack: ExitStack) -> tuple[TextIO, TextIO]:
 
 def run_desktop(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["--gpu-worker"]:
+        from dosbox_voice.gpu_worker import run_worker
+
+        return run_worker(int(args[1]))
     if "--training-worker" in args:
         return cli.main(args)
     path = desktop_log_path()
@@ -43,6 +63,8 @@ def run_desktop(argv: list[str] | None = None) -> int:
         with ExitStack() as stack:
             stream = stack.enter_context(path.open("a", encoding="utf-8", buffering=1))
             output, errors = open_console(stack) if "--console" in args else (stream, stream)
+            if "--console" in args:
+                output, errors = LoggedConsole(output, stream), LoggedConsole(errors, stream)
             stack.enter_context(redirect_stdout(output))
             stack.enter_context(redirect_stderr(errors))
             handler = logging.StreamHandler(stream)
@@ -67,7 +89,7 @@ def run_desktop(argv: list[str] | None = None) -> int:
         show_message(f"Could not start DOSBox Voice:\n{exc}\n\nLog location: {path}", error=True)
         return 1
 
-    if result:
+    if result and "--console" not in args:
         show_message(
             f"DOSBox Voice exited with code {result}.\n\n"
             f"Open this log for the startup error:\n{path}", error=True,
@@ -76,6 +98,7 @@ def run_desktop(argv: list[str] | None = None) -> int:
         flag in args for flag in (
             "--check-config", "--prepare-model", "--check-benchmark-runtimes",
             "--version", "--help", "-h",
+            "--install-gpu-runtime",
         )
     ):
         show_message(path.read_text(encoding="utf-8")[-1800:], error=False)

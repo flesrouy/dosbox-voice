@@ -46,12 +46,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify native benchmark runtimes locally without downloading models or starting voice input",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--install-gpu-runtime", action="store_true",
+        help="Explicitly download and verify optional NVIDIA runtimes (about 3.5 GiB; no model weights)",
+    )
     parser.add_argument("--training-worker", type=Path, help=argparse.SUPPRESS)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.install_gpu_runtime:
+        from dosbox_voice.gpu_runtime import GpuError, install
+
+        try:
+            install()
+        except (GpuError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.training_worker is not None:
         from dosbox_voice.rumble_training import run_worker
         return run_worker(args.training_worker)

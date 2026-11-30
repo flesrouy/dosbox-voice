@@ -64,3 +64,21 @@ def test_log_creation_failure_is_visible(tmp_path, monkeypatch):
     assert desktop.run_desktop([]) == 1
     assert "Could not start" in messages[0][0]
     assert messages[0][1] is True
+
+
+def test_console_output_is_logged_and_errors_never_open_dialogs(tmp_path, monkeypatch):
+    import io
+
+    log, messages = configure_desktop(tmp_path, monkeypatch)
+    output = io.StringIO()
+    monkeypatch.setattr(desktop, "open_console", lambda stack: (output, output))
+
+    def check(args):
+        print("ERROR: diagnostic")
+        return 2
+
+    monkeypatch.setattr(desktop.cli, "main", check)
+    assert desktop.run_desktop(["--console", "--check-config"]) == 2
+    assert "ERROR: diagnostic" in log.read_text(encoding="utf-8")
+    assert "ERROR: diagnostic" in output.getvalue()
+    assert not messages

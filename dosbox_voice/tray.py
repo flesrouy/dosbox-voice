@@ -692,6 +692,46 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             if not view.dirty:
                 view.feedback.set("Saved. Preparing model before restarting voice input...")
 
+    gpu_thread = None
+    gpu_cancel = threading.Event()
+    gpu_events: queue.Queue[tuple[str, str]] = queue.Queue()
+
+    def download_gpu() -> None:
+        nonlocal gpu_thread
+        if gpu_thread is not None and gpu_thread.is_alive():
+            gpu_cancel.set()
+            view.gpu_status.set("Cancelling GPU setup after current network/extraction operation...")
+            return
+        if controller.preparing or benchmark.active or controller.quitting:
+            return
+        if not messagebox.askokcancel(
+            "Download optional NVIDIA GPU support",
+            "Download approximately 3.5 GiB from official PyTorch/PyPI servers?\n\n"
+            "Requires Windows x64 Python 3.12, at least 12 GiB free disk space, "
+            "and a compatible NVIDIA GPU/driver. Files are SHA-256 verified and "
+            "stored under LocalAppData, not in the portable folder. No model weights "
+            "are downloaded. Older GPUs may not be supported.\n\n"
+            "Whisper and Rumble can use supported GPUs; Moonshine stays CPU-only. "
+            "After setup, select auto / auto, Save changes and Prepare saved model. "
+            "Saved CPU choices are not overwritten. Continue?", parent=root,
+        ):
+            return
+        gpu_cancel.clear()
+
+        def work() -> None:
+            from dosbox_voice.gpu_runtime import GpuError, install
+
+            try:
+                install(lambda text: gpu_events.put(("progress", text)), cancelled=gpu_cancel.is_set)
+            except (GpuError, OSError) as exc:
+                gpu_events.put(("error", str(exc)))
+            else:
+                gpu_events.put(("done", "GPU libraries installed. Select auto / auto, Save changes, then Prepare saved model."))
+
+        gpu_thread = threading.Thread(target=work, name="gpu-setup", daemon=True)
+        gpu_thread.start()
+        view.gpu_button.configure(text="Cancel GPU download")
+
     def restart_saved_runtime() -> None:
         if benchmark.active:
             messagebox.showerror("Benchmark active", "Leave Benchmark before restarting voice input.", parent=root)
@@ -714,6 +754,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
             prepare_model()
 
     def quit_app() -> None:
+        gpu_cancel.set()
         if calibration is not None:
             calibration.cancel()
         benchmark.leave()
@@ -724,6 +765,7 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
     view.save_button.configure(command=save)
     view.reload_button.configure(command=reload_settings)
     view.prepare_button.configure(command=prepare_model)
+    view.gpu_button.configure(command=download_gpu)
     view.pause_button.configure(command=controller.toggle_pause)
     root.bind("<Control-s>", lambda event: save())
     root.protocol("WM_DELETE_WINDOW", root.withdraw)
@@ -919,6 +961,17 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         busy = controller.preparing or controller.quitting or benchmark.active or calibrating or controller.review_pause_event.is_set()
         view.save_button.state(["disabled"] if busy else ["!disabled"])
         view.prepare_button.state(["disabled"] if busy else ["!disabled"])
+        while not gpu_events.empty():
+            kind, text = gpu_events.get_nowait()
+            view.gpu_status.set(text)
+            controller.events.put(("log", text))
+            if kind in ("done", "error"):
+                view.gpu_button.configure(text="Download GPU support...")
+            if kind == "error" and not controller.quitting:
+                messagebox.showerror("GPU setup failed", text, parent=root)
+        view.gpu_button.state(["disabled"] if busy and not (
+            gpu_thread is not None and gpu_thread.is_alive()
+        ) else ["!disabled"])
         view.reload_button.state(["disabled"] if busy else ["!disabled"])
         view.pause_button.state(["disabled"] if controller.quitting or controller.benchmark_active or calibrating else ["!disabled"])
         view.benchmark.update(
@@ -934,7 +987,9 @@ def run_tray(config: AppConfig, path: Path, *, force_dry_run: bool = False) -> N
         for button in (view.review_button,):
             button.state(["disabled"] if calibrating or controller.quitting or benchmark.active else ["!disabled"])
         confirm_flagged_miss()
-        if controller.quitting and controller.worker is None and not benchmark.active:
+        if controller.quitting and controller.worker is None and not benchmark.active and not (
+            gpu_thread is not None and gpu_thread.is_alive()
+        ):
             if miss_confirmation is not None:
                 miss_confirmation.close()
             root.quit()

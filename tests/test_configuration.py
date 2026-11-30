@@ -177,10 +177,23 @@ def test_alternative_profiles_validate_before_startup(tmp_path, model, precision
         'device = "cuda"', 'language = ""', "beam_size = 5",
         "vad_filter = true", 'compute_type = "float16"',
     ):
+        if model == "rumble" and incompatible == 'device = "cuda"':
+            continue
         prefix = text if not incompatible.startswith("compute_type") else text.split("compute_type")[0]
         path.write_text(prefix + incompatible + "\n", encoding="utf-8")
         with pytest.raises(ConfigError, match="requires device"):
             load_config(path)
+
+
+@pytest.mark.parametrize(("device", "precision"), [
+    ("auto", "auto"), ("cuda", "float32"), ("cuda", "float16"),
+    ("cuda", "bfloat16"), ("cpu", "auto"),
+])
+def test_rumble_accepts_supported_gpu_aware_profiles(tmp_path, device, precision):
+    path = tmp_path / "config.toml"
+    path.write_text(f'[transcription]\nmodel="rumble"\ndevice="{device}"\ncompute_type="{precision}"\n')
+    config = load_config(path).config.transcription
+    assert (config.device, config.compute_type) == (device, precision)
 
 
 def test_vocabulary_context_is_bounded_and_rumble_only(tmp_path):

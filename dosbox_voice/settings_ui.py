@@ -33,9 +33,9 @@ FIELD_COPY = {
     ("audio", "minimum_seconds"): ("Minimum recording (seconds)", "Clips shorter than this are discarded. Default: 0.15."),
     ("audio", "pre_record_enabled"): ("Pre-recording buffer", "Optional: keep recent audio in RAM before pressing the shortcut. Windows shows the microphone in use while armed. Shared mode allows other apps to use it. Pausing releases the microphone. Save to apply."),
     ("audio", "pre_record_ms"): ("Pre-recording duration (ms)", "Keep the last 50–2000 milliseconds before the shortcut. Default: 300. Older background audio is discarded, never transcribed or saved."),
-    ("transcription", "model"): ("Speech model", "Whisper: tiny.en/base.en/small.en. rumble: Rumble-2-Flash. moonshine-small: Moonshine English Small Streaming. Alternatives use fixed CPU/English settings; Whisper-only controls are disabled."),
-    ("transcription", "device"): ("Processing device", "Use cpu for compatibility, or cuda with a supported NVIDIA GPU."),
-    ("transcription", "compute_type"): ("Compute precision", "Whisper CPU: int8 recommended. Rumble: float32. Moonshine: native quantized (int8)."),
+    ("transcription", "model"): ("Speech model", "Whisper: tiny.en/base.en/small.en. rumble: Rumble-2-Flash. moonshine-small: Moonshine English Small Streaming (CPU only). Whisper and Rumble support optional NVIDIA GPU setup."),
+    ("transcription", "device"): ("Processing device", "cpu preserves CPU operation. auto selects supported installed GPU hardware, otherwise CPU. cuda requires a compatible NVIDIA GPU. GPU failures are reported, not silently retried."),
+    ("transcription", "compute_type"): ("Compute precision", "auto chooses CPU int8/GPU int8_float16 for Whisper and CPU float32/GPU bf16 or fp16 for Rumble. Moonshine: native int8."),
     ("transcription", "language"): ("Recognition language", "Use a language code such as en. Leave blank to detect automatically."),
     ("transcription", "beam_size"): ("Decoding beam size", "Whisper only: 1 favors speed. Higher values explore more possible transcriptions."),
     ("transcription", "vad_filter"): ("Filter non-speech audio", "Whisper only. Usually unnecessary: push to talk already limits the recording."),
@@ -55,7 +55,7 @@ SUGGESTIONS = {
     ("hotkey", "combination"): ("f1", "f9", "ctrl+alt+space"),
     ("transcription", "model"): ("tiny.en", "base.en", "small.en", "tiny", "base", "small", "rumble", "moonshine-small"),
     ("transcription", "device"): ("cpu", "cuda", "auto"),
-    ("transcription", "compute_type"): ("int8", "float16", "float32", "int8_float16"),
+    ("transcription", "compute_type"): ("auto", "int8", "float16", "bfloat16", "float32", "int8_float16"),
     ("transcription", "language"): ("en", "es", "fr", "de", ""),
 }
 
@@ -217,6 +217,7 @@ class SettingsView:
                 preparation_help.pack(anchor="w", fill="x", pady=(6, 12))
                 def wrap_preparation(event: tk.Event) -> None:
                     wrap_label(preparation_help, max(180, event.width - 40))
+                    wrap_label(self.gpu_status_label, max(180, event.width - 40))
                     canvas = event.widget.master.master
                     if isinstance(canvas, tk.Canvas):
                         self._schedule_scrollregion(canvas)
@@ -226,7 +227,18 @@ class SettingsView:
                     preparation, text="Prepare saved model", name="prepare",
                     style="Secondary.TButton",
                 )
-                self.prepare_button.pack(anchor="w")
+                self.gpu_button = ttk.Button(
+                    preparation, text="Download GPU support...", name="gpu",
+                    style="Secondary.TButton",
+                )
+                self.gpu_button.pack(anchor="w", pady=(8, 0))
+                self.gpu_status = tk.StringVar(value="Optional NVIDIA runtimes are downloaded only with your confirmation.")
+                self.gpu_status_label = ttk.Label(
+                    preparation, textvariable=self.gpu_status, style="Help.TLabel",
+                    wraplength=430,
+                )
+                self.gpu_status_label.pack(anchor="w", fill="x", pady=(6, 0))
+                self.prepare_button.pack(anchor="w", pady=(8, 0))
 
         phrase_page = self.pages["phrases"]
         syntax = ttk.Frame(phrase_page, style="Page.TFrame")
@@ -617,6 +629,7 @@ class SettingsView:
 
     def _configure_model_controls(self, *args: Any) -> None:
         model = self.get_value("transcription", "model")
+        model_changed = model != self._previous_model
         if self._previous_model == "rumble" and model != "rumble":
             self._rumble_context = self.get_value("transcription", "context")
         if model != "rumble":
@@ -639,6 +652,9 @@ class SettingsView:
                 "device": "cpu", "compute_type": ALTERNATIVE_MODELS[model],
                 "language": "en", "beam_size": 1, "vad_filter": False,
             }
+            if model == "rumble" and not model_changed:
+                options.pop("device")
+                options.pop("compute_type")
             for key, value in options.items():
                 self.set_value("transcription", key, value)
         elif self._alternate_selected:
@@ -646,7 +662,9 @@ class SettingsView:
                 self.set_value("transcription", key, value)
         for key in self._whisper_options:
             self.controls[("transcription", key)].state(
-                ["disabled"] if alternative else ["!disabled"],
+                ["disabled"] if alternative and not (
+                    model == "rumble" and key in ("device", "compute_type")
+                ) else ["!disabled"],
             )
         self._alternate_selected = alternative
 

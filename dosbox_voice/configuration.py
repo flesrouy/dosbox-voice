@@ -59,6 +59,15 @@ def validate_transcription_profile(config: TranscriptionConfig) -> None:
     if config.model not in ALTERNATIVE_MODELS:
         return
     required = ALTERNATIVE_MODELS[config.model]
+    if config.model == "rumble":
+        if (
+            config.device not in ("cpu", "cuda", "auto")
+            or config.compute_type not in ("float32", "float16", "bfloat16", "auto")
+            or (config.device == "cpu" and config.compute_type not in ("float32", "auto"))
+            or config.language != "en" or config.beam_size != 1 or config.vad_filter
+        ):
+            raise ConfigError("rumble requires device cpu/cuda/auto, CPU float32 or GPU float16/bfloat16/float32 (auto supported), language='en', beam_size=1 and vad_filter=false.")
+        return
     if (
         config.device != "cpu" or config.compute_type != required or config.language != "en"
         or config.beam_size != 1 or config.vad_filter

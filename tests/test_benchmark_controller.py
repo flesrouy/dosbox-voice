@@ -436,6 +436,23 @@ def test_real_recorder_accept_uses_saved_device_without_public_config_attribute(
     poll_until(runtime, benchmark, lambda: not benchmark.active)
 
 
+@pytest.mark.parametrize(("device", "workers"), [("cpu", 2), ("auto", 1), ("cuda", 1)])
+def test_gpu_comparisons_are_sequential_and_cpu_choice_is_preserved(tmp_path, monkeypatch, device, workers):
+    from dosbox_voice import benchmark_controller as module
+    from dosbox_voice.benchmark_models import profile_for
+    from dosbox_voice.configuration import TranscriptionConfig
+
+    runtime = SimpleNamespace(config=AppConfig(transcription=TranscriptionConfig(device=device)))
+    controller = BenchmarkController(runtime, root=tmp_path, adapter_factory=lambda key: object())
+    controller.corpus = SimpleNamespace(complete=True)
+    calls = []
+    monkeypatch.setattr(module.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(module, "evaluate", lambda *args, **kwargs: calls.append(kwargs) or {})
+    monkeypatch.setattr(controller, "_start_when_ready", lambda operation, work: work())
+    controller.compare([profile_for("rumble"), profile_for("tiny.en-beam1")])
+    assert calls[0]["workers"] == workers
+
+
 def test_snapshot_isolated_from_capture_and_reports_capture_failures():
     from dosbox_voice.audio import AudioError, AudioRecorder
     from dosbox_voice.configuration import AudioConfig

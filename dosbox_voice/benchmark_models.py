@@ -117,6 +117,7 @@ class _Adapter:
     def __init__(
         self, profile: Profile, *, cache_root: Path | None = None,
         state_root: Path | None = None, cpu_threads: int | None = None, context: str = "",
+        device: str = "cpu", precision: str | None = None,
     ) -> None:
         self.profile = profile
         self.cache_root = (cache_root or default_huggingface_cache()).resolve()
@@ -126,6 +127,12 @@ class _Adapter:
         self._model_path: Path | None = None
         self.cpu_threads = cpu_threads
         self.context = context
+        self.device = device
+        self.precision = precision or self.profile.precision
+        self.effective_device = "cpu"
+        self.effective_precision = self.profile.precision
+        self.device_reason = "Explicit CPU selection."
+        self._remote = None
 
     @property
     def state_path(self) -> Path:
@@ -144,7 +151,8 @@ class _Adapter:
             except importlib.metadata.PackageNotFoundError:
                 versions[distribution] = "unavailable"
         info: dict[str, Any] = {
-            "device": "cpu", "precision": self.profile.precision,
+            "device": self.effective_device, "precision": self.effective_precision,
+            "selection_reason": self.device_reason,
             "beam": self.profile.beam, "packages": versions,
             "cpu_threads": self.cpu_threads,
             "context": self.context,
@@ -154,6 +162,12 @@ class _Adapter:
             info["replay_chunk_samples"] = 8000
             info["replay_sample_rate"] = 16000
             info["latency_kind"] = "fixed-schedule replay including final flush"
+        if self._remote is not None:
+            info["gpu"] = {
+                key: self._remote.info[key]
+                for key in ("device_name", "torch_version", "cuda_version")
+                if key in self._remote.info
+            }
         return info
 
     def _marked_path(self) -> Path | None:
@@ -276,6 +290,9 @@ class _Adapter:
             raise _error(f"{self.profile.label} transcription failed: {exc}") from exc
 
     def close(self) -> None:
+        if self._remote is not None:
+            self._remote.close()
+            self._remote = None
         model, self._model = self._model, None
         self._processor = None
         if model is not None:
@@ -308,8 +325,17 @@ class WhisperAdapter(_Adapter):
     def _load_path(self, path: Path) -> None:
         from faster_whisper import WhisperModel
 
+        if self.device != "cpu" or self.precision == "auto":
+            from dosbox_voice.gpu_runtime import whisper_options
+
+            self.effective_device, self.effective_precision = whisper_options(self.device, self.precision)
+            self.device_reason = (
+                "Auto selected CPU: GPU runtime/hardware unavailable or unsupported."
+                if self.device == "auto" and self.effective_device == "cpu"
+                else f"Selected {self.effective_device}."
+            )
         self._model = WhisperModel(
-            str(path), device="cpu", compute_type="int8", local_files_only=True,
+            str(path), device=self.effective_device, compute_type=self.effective_precision, local_files_only=True,
             **({"cpu_threads": self.cpu_threads} if self.cpu_threads is not None else {}),
         )
 
@@ -342,6 +368,29 @@ class RumbleAdapter(_Adapter):
         )).resolve()
 
     def _load_path(self, path: Path) -> None:
+        self.effective_device, self.effective_precision = "cpu", "float32"
+        if self.device != "cpu":
+            from dosbox_voice.gpu_runtime import GpuError, installed_path
+            from dosbox_voice.gpu_worker import RemoteRumble
+
+            if installed_path() is not None:
+                self._remote = RemoteRumble()
+                if self._remote.info["available"]:
+                    result = self._remote.load(path, self.precision, self.adapter_id, self.context)
+                    self.effective_device = result["device"]
+                    self.effective_precision = result["precision"]
+                    self.device_reason = "Compatible NVIDIA GPU selected."
+                    self._model = self._remote
+                    logging.getLogger(__name__).info("Rumble: %s / %s (%s)", self.effective_device, self.effective_precision, self._remote.info["device_name"])
+                    return
+                self._remote.close()
+                self._remote = None
+            if self.device == "cuda":
+                raise GpuError("Rumble CUDA requires Download GPU support and a compatible NVIDIA GPU/driver.")
+            if self.precision not in ("auto", "float32"):
+                raise GpuError("No compatible Rumble GPU is available; use auto precision or CPU float32.")
+            logging.getLogger(__name__).info("Rumble auto: CPU float32 (GPU runtime/hardware unavailable).")
+            self.device_reason = "Auto selected CPU: GPU runtime/hardware unavailable or unsupported."
         import torch
         from transformers import AutoModelForMultimodalLM, AutoProcessor
 
@@ -365,6 +414,8 @@ class RumbleAdapter(_Adapter):
             self._model = PeftModel.from_pretrained(self._model, str(adapter_path), local_files_only=True).eval()
 
     def _transcribe(self, samples: np.ndarray) -> str:
+        if self._remote is not None:
+            return self._remote.transcribe(samples)
         import torch
 
         inputs = self._processor.apply_transcription_request(
@@ -429,7 +480,10 @@ class MoonshineAdapter(_Adapter):
             stream.close()
 
 
-def create_adapter(key: str, *, cpu_threads: int | None = None, context: str = "") -> _Adapter:
+def create_adapter(
+    key: str, *, cpu_threads: int | None = None, context: str = "",
+    device: str = "cpu", precision: str | None = None,
+) -> _Adapter:
     if context and key != "rumble":
         raise _error("Vocabulary context is supported only by Rumble.")
     profile = profile_for(key)
@@ -440,6 +494,8 @@ def create_adapter(key: str, *, cpu_threads: int | None = None, context: str = "
     return adapter_type(
         profile, cpu_threads=cpu_threads if key != "moonshine-small" else None,
         context=context,
+        device="cpu" if key == "moonshine-small" else device,
+        precision=precision or ("auto" if device != "cpu" else None),
     )
 
 

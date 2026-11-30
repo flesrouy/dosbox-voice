@@ -57,6 +57,7 @@ executable = EXE(
     [],
     exclude_binaries=True,
     name="DOSBox Voice",
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
 )
@@ -65,4 +66,5 @@ application = COLLECT(
     analysis.binaries,
     analysis.datas,
     name="DOSBox Voice",
+    upx=False,
 )
