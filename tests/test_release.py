@@ -101,3 +101,9 @@ def test_release_rejects_non_cpu_torch(project, monkeypatch):
     monkeypatch.setattr(release.importlib.metadata, "version", lambda name: "2.15.0+cu132")
     with pytest.raises(ValueError, match="CPU Torch"):
         release.package()
+
+
+def test_smoke_rejects_a_portable_drop_missing_the_local_training_template(project, monkeypatch):
+    monkeypatch.setattr(release.subprocess, "run", lambda *args, **kwargs: pytest.fail("Missing assets must fail before launch"))
+    with pytest.raises(ValueError, match="Missing local training model-card template"):
+        release.smoke(project / "dist" / "DOSBox Voice", "1.2.3")

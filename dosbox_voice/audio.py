@@ -1,16 +1,39 @@
 from __future__ import annotations
 
+import ctypes
 import sys
 import threading
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 from dosbox_voice.configuration import AudioConfig, validate_audio_config
 
 
 class AudioError(RuntimeError):
     """Raised when microphone capture fails."""
+
+
+@contextmanager
+def audio_thread() -> Iterator[None]:
+    """Keep WASAPI's COM apartment alive on each restarted capture thread."""
+    if sys.platform != "win32":
+        yield
+        return
+    ole32 = ctypes.WinDLL("ole32")
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+    result = ole32.CoInitializeEx(None, 0)
+    if result < 0 and result != -2147417850:  # RPC_E_CHANGED_MODE: already initialized.
+        raise AudioError(f"Could not initialize Windows audio thread: HRESULT 0x{result & 0xFFFFFFFF:08X}")
+    try:
+        yield
+    finally:
+        if result >= 0:
+            ole32.CoUninitialize()
 
 
 @dataclass(frozen=True)

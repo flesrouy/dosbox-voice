@@ -98,7 +98,10 @@ class KeyboardInjector:
 
 
 class WindowsSendInputBackend:
+    KEYEVENTF_EXTENDEDKEY = 0x0001
     KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_SCANCODE = 0x0008
+    MAPVK_VK_TO_VSC_EX = 4
 
     _VK_KEYS = {
         "BACKSPACE": 0x08,
@@ -137,6 +140,8 @@ class WindowsSendInputBackend:
         self._user32.SendInput.restype = wintypes.UINT
         self._user32.VkKeyScanW.argtypes = (wintypes.WCHAR,)
         self._user32.VkKeyScanW.restype = ctypes.c_short
+        self._user32.MapVirtualKeyW.argtypes = (wintypes.UINT, wintypes.UINT)
+        self._user32.MapVirtualKeyW.restype = wintypes.UINT
 
     def send_character(self, character: str) -> None:
         if character == "\n":
@@ -193,10 +198,19 @@ class WindowsSendInputBackend:
             self.release_pressed_modifiers()
 
     def _send_event(self, virtual_key: int, *, key_up: bool) -> None:
+        scan_code = self._user32.MapVirtualKeyW(virtual_key, self.MAPVK_VK_TO_VSC_EX)
+        if not scan_code:
+            raise InjectionError(f"No keyboard scan code for virtual key {virtual_key:#x}")
+        # SDL-based emulators need physical scan codes, not virtual-key-only events.
+        flags = self.KEYEVENTF_SCANCODE
+        if scan_code & 0xFF00 == 0xE000:
+            flags |= self.KEYEVENTF_EXTENDEDKEY
+        if key_up:
+            flags |= self.KEYEVENTF_KEYUP
         keyboard_input = KEYBDINPUT(
-            virtual_key,
             0,
-            self.KEYEVENTF_KEYUP if key_up else 0,
+            scan_code & 0xFF,
+            flags,
             0,
             0,
         )

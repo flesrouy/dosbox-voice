@@ -130,6 +130,38 @@ may be under the hidden-icons arrow). Double-click it, or right-click and choose
 **Settings...**. The menu also offers **Pause/Resume**, **Restart voice input**,
 and **Quit**. Closing the settings window only hides it back to the tray.
 
+### Automatic model loading and unloading
+
+The tray starts in **Waiting for DOSBox (model unloaded)** when no DOSBox-family
+process is running. It checks all running processes about every **2 seconds**,
+not just the foreground window, for the standard DOSBox, DOSBox-X and DOSBox
+Staging executable names listed in the default configuration. Minimized and
+background emulators count; Notepad and other non-DOSBox allowlist entries do
+not keep the model loaded automatically. Foreground typing still requires the
+saved executable allowlist.
+
+Starting DOSBox loads and warms the saved, already-prepared speech model in a
+separate local worker process. Wait for **Ready** before using push-to-talk.
+After the last DOSBox process exits, a **30-second** grace period avoids repeated
+reloads during quick restarts. The app then stops voice input and the microphone
+buffer, closes the speech worker, and returns its model/native-runtime memory to
+Windows. An active recording or transcription is allowed to finish first.
+The lightweight tray/settings process stays open. Model loading is always offline;
+downloads still require explicit preparation.
+
+Opening **Speech model > Test/Calibration** also loads the model and keeps it
+available while that page is active. For live Notepad dictation, custom-renamed
+emulators, or other explicitly allowlisted applications, check **Keep voice input
+loaded** in the tray menu. This override lasts until unchecked or the app exits.
+Leaving these explicit modes starts the same grace period if DOSBox is absent.
+Pause remains in effect across unloading/reloading. Process-monitoring failures
+are reported visibly and keep the runtime loaded rather than treating an unknown
+process list as an absent emulator.
+
+Explicit benchmark/training operations retain their own lifecycle; automatic
+unloading does not interrupt them. **Console mode** remains an explicitly started,
+continuously available runtime and does not depend on the tray or process monitor.
+
 The settings window uses sidebar navigation for push to talk, microphone,
 speech model, allowed applications, typing options, phrase shortcuts, and
 activity. Each option includes contextual help; editable model/device choices
@@ -147,7 +179,8 @@ at least one executable is required.
 
 **Activity** shows runtime messages and errors. **Save changes** (or `Ctrl+S`) validates
 the options and mappings, saves to the same configuration file, stops the
-existing runtime, and starts a new one with the saved options. Model
+existing runtime, and starts a new one with the saved options when DOSBox or an
+explicit test/override needs it. Model
 profiles without a matching preparation marker are saved but not started:
 the app offers to **Prepare saved model** first. Accepting explicitly permits
 downloading/verifying that profile, then restarts voice input only on success.
@@ -704,8 +737,45 @@ alone does not acoustically retrain a model.
 
 #### Optional local Rumble weight training
 
-The **How learning works** tab explains the four stages: collect examples,
-record evaluation audio, fine-tune/evaluate, and optionally activate.
+Confirmed gameplay corrections can feed real voice adaptation, not just text
+replacements. Save what you actually said after flagging a miss; the original
+audio and confirmed text stay together locally. The app checks saved Rumble
+recordings in the background without loading a model or pausing gameplay.
+**Learn my voice automatically** is on by default for Rumble in
+**Speech model > Model**. Saving the corrected words is the only required
+interaction. When the audit finds enough independent data and evidence
+supporting tuning, local fine-tuning is queued automatically. It waits until
+DOSBox is closed, the inference worker has unloaded and settings are hidden.
+It pauses for gameplay or settings use and can retry later. No new recordings,
+training wizard, confirmation, uploads or model downloads are needed.
+
+The app automatically applies only a validated improvement, reports the outcome
+in **Activity** and a tray notification, and retains the current model otherwise.
+Long notifications are shortened to fit Windows; **Activity** keeps the full result.
+Automatic learning notifies when training actually starts or finishes, not merely
+when saved recordings are eligible. Previously evaluated, unchanged batches stay
+quiet on restart.
+Training temporarily uses model memory in an owned subprocess that exits afterward.
+This is batched adaptation, not an immediate weight update after every correction.
+Unchanged datasets with a completed evaluation are not repeatedly trained,
+including after restart. Failed runs can retry the same recordings on a new
+launch; no new corrections are required. Progress reads and writes tolerate brief Windows
+file-sharing locks, while persistent access failures remain visible.
+Disable the checkbox for manual-only training; the equivalent setting is
+`[learning] automatic_fine_tuning = false`. Console mode does not start automatic
+training. Disable automatic learning and clear **Trained Rumble version** to
+roll back to original Rumble.
+
+Open **Speech model > Test > Review misses > Fine-tune from my corrections**
+to analyze the saved pairs and view readiness, exclusions and the recommended
+next step. When supported, choose **Prepare fine-tuning** to continue with
+saved-data evaluation, actual weight updates and optional manual activation.
+There is no need to restart a calibration baseline merely to use saved
+corrections. If there are too few independent clips, unresolved labels or
+capture problems, the audit explains what is missing instead of training anyway.
+
+The **How learning works** tab explains collecting examples, independent
+evaluation, fine-tuning and activation.
 **Resume recordings** resumes collection, not a training job.
 **Prepare fine-tuning** is available between completed Rumble rounds and
 opens the remaining stages inside Calibration, not a second window.
@@ -713,32 +783,35 @@ This offers real rank-4 LoRA adaptation of audio/decoder attention weights, sepa
 from hints and exact command corrections. Whisper and Moonshine still support
 analysis/practice, but not weight training through this feature.
 
-Training requires at least 20 verified training and eight development clips,
-with duplicate audio and related command contexts grouped together. Clips must
+Training requires at least 20 verified training, eight development and eight
+saved evaluation clips, with duplicate audio and related command contexts kept
+out of other splits. Entire related groups are withheld even when only some
+of their recordings are selected for evaluation. Clips must
 be at most 12 seconds. Changed labels, runtime failures, and confirmed prompt
 deviations are excluded. Continue collecting if the split is too small. At most
 100 training clips are selected for a bounded personal run.
 
 The guided training card shows the current step, train/development/evaluation
 counts and the one available primary action. **Show details** reveals readiness,
-verified labels and each dataset's role. The evaluation recording pane opens
-automatically during capture and returns to the summary when eight clips are saved;
-there are no plan/evaluation subtabs.
+verified labels and each dataset's role. Preparing manual training reuses saved
+audio too; it does not require microphone capture.
 When the collection includes tempo examples, eligible pace clips are prioritized
 within the 100-clip training cap, while related variants remain in one split.
-The fresh independent test uses four natural broad prompts, two faster prompts
-and two varied-pace prompts. A passing candidate must not regress in word-error
+The saved independent check includes four broad-coverage clips and, when pace
+examples exist, two faster and two varied clips plus available labelled natural
+speech. Older unlabelled recordings are never relabelled as natural; their raw
+scores still count toward overall/broad evaluation. Activity reports the actual
+pace counts. A passing candidate must not regress in word-error
 rate or exact recognition in any pace condition, in addition to the existing
 overall/broad gates. Opening preparation still does not train or activate a model.
-Opening this introduction does not reserve prompts, record audio, or start training.
-Choose **Record 8 evaluation clips** to collect fresh reserved test recordings,
-four for broader coverage. These never enter training or adaptive analysis:
-they measure whether the candidate improves. **Pause evaluation** and
-**Resume evaluation** affect only this capture stage.
+Opening this introduction does not record audio or start training.
+Evaluation recordings never enter weight updates or checkpoint selection.
+These previously reviewed recordings are independent of this training run,
+not fresh evidence of general gameplay accuracy.
 
-Once all eight clips are accepted, **Fine-tune & evaluate** becomes available.
-Its confirmation explicitly authorizes actual weight updates using the earlier
-training clips; the eight new clips remain evaluation-only. Nothing is uploaded
+In manual mode, **Fine-tune & evaluate** explicitly authorizes weight updates
+using the selected training clips; the eight saved clips remain evaluation-only.
+With automatic learning enabled, no such confirmation is needed. Nothing is uploaded
 or downloaded. The app stops gameplay and releases its inference worker before
 starting an owned training subprocess. Training uses at most two epochs,
 small batches, and development loss to select a checkpoint. It prefers CUDA
@@ -907,7 +980,8 @@ matches are not supported.
   available when `suppress = false`.
 - **Microphone errors:** confirm Windows microphone privacy access for desktop
   apps. Set `audio.device` to a device number or exact device name if the
-  default input is wrong.
+  default input is wrong. WASAPI capture initializes Windows COM on each voice
+  runtime thread so microphone capture can restart after automatic model unloading.
 - **Typing errors:** text is translated through the active Windows keyboard
   layout. This MVP targets ordinary US-English DOS-game input; use a US layout
   for predictable punctuation.
@@ -923,7 +997,23 @@ matches are not supported.
   `device = "cpu"`, `compute_type = "int8"`, `beam_size = 1`, and
   `vad_filter = false`. Larger models improve accuracy but cost latency.
 - **DOSBox does not receive keys:** disable conflicting DOSBox hotkeys, keep the
-  emulator focused, and increase `character_delay_ms`.
+  emulator focused, and increase `character_delay_ms`. Check **Activity** after
+  holding and releasing the configured push-to-talk key (default **F1**):
+  `Recording...`, `Result:`, `Target allowed: dosbox.exe`, and `Injected:`
+  identify how far the attempt progressed. `dosbox.exe` is already allowed by
+  default. `Injected:` means Windows accepted the input, not that the emulator
+  consumed it. Native input includes hardware scan codes for SDL-based emulators
+  such as DOSBox Staging; older builds sent virtual-key-only events that Windows
+  could accept while SDL ignored the typing.
+- **High memory use:** the selected local speech model remains loaded and warmed
+  while voice input is needed. Normal tray recognition runs in a separate worker
+  that exits after the DOSBox-absent grace period, unless Test/Calibration or
+  **Keep voice input loaded** is active. Rumble on CPU uses float32 weights plus the
+  PyTorch/Transformers runtime, so gigabyte-scale RAM use is possible even when
+  idle. For a lighter option, select Whisper `tiny.en`, CPU, and `int8` precision;
+  save and explicitly prepare that model if needed. This trades recognition
+  characteristics for a smaller runtime/model footprint; it is not evidence
+  that any particular amount of memory use is leak-free.
 
 The app reports capture, model, foreground-process, mapping, and `SendInput`
 failures explicitly. It never silently falls back to clipboard or cloud input.

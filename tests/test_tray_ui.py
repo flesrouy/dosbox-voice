@@ -319,7 +319,8 @@ def test_flagged_miss_review_confirms_reference_without_copying_audio(tmp_path, 
     audio = (store.root / f"{key}.wav").read_bytes()
     root = tk.Tk()
     try:
-        window = FailureReviewWindow(root, runtime, store)
+        saved = []
+        window = FailureReviewWindow(root, runtime, store, on_saved=lambda: saved.append(key))
         window.open()
         root.update()
         assert window.reference.get() == ("open damage gate" if spoken_punctuation else "")
@@ -327,6 +328,7 @@ def test_flagged_miss_review_confirms_reference_without_copying_audio(tmp_path, 
         assert "FLAGGED" in window.table.item(key, "values")[0]
         window.reference.set("open the damaged gate")
         window.save()
+        assert saved == [key]
         window.close()
         window.open()
         assert window.reference.get() == "open the damaged gate"
@@ -641,6 +643,183 @@ def test_spoken_punctuation_control_and_raw_preview(tmp_path, request):
         root.destroy()
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+@pytest.mark.parametrize("interrupt,result,completed", [
+    (False, "validated", False), (True, "validated", False),
+    (False, "rejected", False), (True, "rejected", False),
+    (False, "validated", True), (False, "rejected", True),
+])
+def test_tray_automatically_trains_saved_corrections_and_persists_passing_adapter(tmp_path, monkeypatch, request, interrupt, result, completed):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import time
+    import tkinter as tk
+    import pystray
+    from tkinter import messagebox
+    from dosbox_voice import automatic_training, tray
+    from dosbox_voice.failure_recordings import FailureRecordingStore
+    from dosbox_voice.rumble_training import atomic_json
+    from pystray._util import win32
+
+    _, collection = training_collection(tmp_path, monkeypatch, clips=40)
+    store = collection.store
+    for index, (reference, raw) in enumerate((
+        ("follow the changed route", "follow the change route"),
+        ("describe the arranged lanterns", "describe the arrange lanterns"),
+    )):
+        clip = store.load(collection.evidence[index]["key"])
+        store.save(replace(clip, clip=replace(clip.clip, samples=clip.clip.samples[::-1].copy()), transcript=raw), reference)
+    original_audio = {path.name: path.read_bytes() for path in store.root.iterdir()}
+    monkeypatch.setattr("dosbox_voice.failure_recordings.FailureRecordingStore",
+                        lambda root=None: FailureRecordingStore(root or store.root))
+    monkeypatch.setattr(automatic_training, "training_dependencies", lambda: None)
+    monkeypatch.setattr(tray, "dosbox_running", lambda: False)
+    monkeypatch.setattr(tray, "create_model_manager", lambda _: SimpleNamespace(has_preparation_marker=lambda: True))
+    launches, notifications, errors, failures = [], [], [], []
+    result_message = "Raw evaluation details. " * 20 + "Full result retained in Activity."
+    controllers, views = [], []
+    real_controller = tray.RuntimeController
+    from dosbox_voice.settings_ui import SettingsView
+
+    def create_controller(config, **kwargs):
+        def app_factory(config, **options):
+            def run():
+                options["on_ready"]()
+                options["stop_event"].wait()
+            return SimpleNamespace(run=run)
+        controller = real_controller(config, app_factory=app_factory, **kwargs)
+        controllers.append(controller)
+        return controller
+
+    def create_view(*args, **kwargs):
+        view = SettingsView(*args, **kwargs)
+        views.append(view)
+        return view
+
+    monkeypatch.setattr(tray, "RuntimeController", create_controller)
+    monkeypatch.setattr("dosbox_voice.settings_ui.SettingsView", create_view)
+
+    def launch(command, **kwargs):
+        import json
+        request_path = Path(command[-1])
+        data = json.loads(request_path.read_text())
+        assert data["saved_evaluation"] and len(data["dataset"]["final"]) == 8
+        launches.append(data["id"])
+        atomic_json(request_path.parent / "status.json", {"state": result, "message": result_message})
+        process = SimpleNamespace(returncode=None if interrupt else 0)
+        process.poll = lambda: process.returncode
+        process.terminate = lambda: setattr(process, "returncode", -15)
+        process.wait = lambda **kwargs: process.returncode
+        return process
+
+    monkeypatch.setattr(automatic_training, "subprocess", SimpleNamespace(
+        Popen=launch, CREATE_NO_WINDOW=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        TimeoutExpired=subprocess.TimeoutExpired, STDOUT=subprocess.STDOUT,
+    ))
+    def notify(message, title):
+        win32.NOTIFYICONDATAW(szInfo=message, szInfoTitle=title)
+        notifications.append(message)
+
+    icon = SimpleNamespace(visible=False, update_menu=lambda: None, stop=lambda: None, notify=notify)
+    icon.run_detached = lambda setup: setup(icon)
+    monkeypatch.setattr(pystray, "Icon", lambda *args, **kwargs: icon)
+    monkeypatch.setattr(messagebox, "showerror", lambda *args, **kwargs: errors.append(args))
+    monkeypatch.setattr(messagebox, "askokcancel", lambda *args, **kwargs: pytest.fail("No interaction is needed"))
+    path = tmp_path / "config.toml"
+    load_config(path)
+    path.write_text(path.read_text().replace('model = "tiny.en"', 'model = "rumble"').replace('compute_type = "int8"', 'compute_type = "float32"'))
+    previous_state = None
+    if completed:
+        from threading import Event
+        from dosbox_voice.recording_audit import audit_recordings
+
+        profile = load_config(path).config.transcription
+        runtime = SimpleNamespace(worker=None, benchmark_active=False)
+        runtime.suspend_for_benchmark = lambda: setattr(runtime, "benchmark_active", True)
+        runtime.resume_after_benchmark = lambda: setattr(runtime, "benchmark_active", False)
+        learner = automatic_training.AutomaticTraining(runtime, store)
+        report = audit_recordings(store, profile, seen=set(), lineage=[], stop=Event(), reserve_evaluation=True)
+        learner.offer(report)
+        learner.poll(profile, enabled=True, idle=True, activate=lambda _: None)
+        learner.poll(profile, enabled=True, idle=True, activate=lambda _: None)
+        assert not learner.active
+        previous_state = learner.state_path.read_text()
+        learner.close()
+        launches.clear()
+    offered = []
+    real_offer = automatic_training.AutomaticTraining.offer
+
+    def observe_offer(learner, report):
+        offered.append(learner)
+        real_offer(learner, report)
+
+    monkeypatch.setattr(automatic_training.AutomaticTraining, "offer", observe_offer)
+    real_tk = tk.Tk
+
+    def create_root():
+        root = real_tk()
+        deadline = time.monotonic() + 10
+        opened = False
+
+        def check():
+            nonlocal opened
+            try:
+                saved = load_config(path).config
+                if completed and offered and offered[-1].pending is None:
+                    assert not launches and not notifications and not errors
+                    assert not saved.transcription.rumble_adapter and not offered[-1].active
+                    assert offered[-1].state_path.read_text() == previous_state
+                    assert "FINE-TUNING READY:" not in views[0].log.get("1.0", "end")
+                    root.quit()
+                    return
+                if interrupt and launches:
+                    if not opened:
+                        opened = True
+                        views[0].select("test")
+                        root.deiconify()
+                    elif not controllers[0].benchmark_active:
+                        assert controllers[0].preview_mode.is_set()
+                        assert not saved.transcription.rumble_adapter and not errors
+                        root.quit()
+                        return
+                if saved.transcription.rumble_adapter:
+                    assert launches == [saved.transcription.rumble_adapter]
+                    assert root.state() == "withdrawn" and not errors
+                    assert any("applied automatically" in message for message in notifications)
+                    assert saved.learning.automatic_fine_tuning
+                    assert result_message in views[0].log.get("1.0", "end")
+                    root.quit()
+                    return
+                if not interrupt and result == "rejected" and any(
+                    message.startswith("VOICE LEARNING: Current model retained.") for message in notifications
+                ):
+                    assert not saved.transcription.rumble_adapter and launches and not errors
+                    assert root.state() == "withdrawn" and not controllers[0].benchmark_active
+                    assert result_message in views[0].log.get("1.0", "end")
+                    root.quit()
+                    return
+                assert time.monotonic() < deadline, "Automatic correction training did not run"
+                root.after(100, check)
+            except BaseException as exc:
+                failures.append(exc)
+                root.quit()
+
+        root.after(100, check)
+        return root
+
+    monkeypatch.setattr(tk, "Tk", create_root)
+    tray.run_tray(load_config(path).config, path)
+    assert not failures and not errors
+    if not completed:
+        assert any(message.startswith("VOICE LEARNING: Automatically fine-tuning") for message in notifications)
+        assert not any(message.startswith("FINE-TUNING READY:") for message in notifications)
+    assert {path.name: path.read_bytes() for path in store.root.iterdir()} == original_audio
+
+
 def training_collection(tmp_path, monkeypatch, *, clips=28):
     import numpy as np
     from dosbox_voice.audio import AudioClip
@@ -881,7 +1060,8 @@ def test_audit_tuning_recommendation_opens_only_the_existing_inline_preparation(
     from dosbox_voice.recording_audit import audit_recordings
     from dosbox_voice.review_ui import CalibrationWindow
 
-    runtime, collection = training_collection(tmp_path, monkeypatch)
+    monkeypatch.setattr("dosbox_voice.review_ui.messagebox.showerror", lambda *args, **kwargs: pytest.fail(str(args)))
+    runtime, collection = training_collection(tmp_path, monkeypatch, clips=36)
     for index, (reference, raw) in enumerate((
         ("follow the changed route", "follow the change route"),
         ("describe the arranged lanterns", "describe the arrange lanterns"),
@@ -897,6 +1077,7 @@ def test_audit_tuning_recommendation_opens_only_the_existing_inline_preparation(
     assert collection.audit_report.recommendation == "tuning"
     root = tk.Tk()
     try:
+        root.geometry("820x560")
         parent = ttk.Frame(root)
         parent.pack(fill="both", expand=True)
         main = CalibrationWindow(root, collection, parent=parent, activate=lambda _: pytest.fail("No candidate exists"))
@@ -907,13 +1088,80 @@ def test_audit_tuning_recommendation_opens_only_the_existing_inline_preparation(
         root.update()
         assert flow is not None and flow.dialog is None
         assert flow.window.master is parent and flow.process is None
-        assert not runtime.benchmark_active and len(collection.evidence) == 30
-        assert flow.record_button.cget("text") == "Record 8 evaluation clips"
+        assert not runtime.benchmark_active and len(collection.evidence) == 38
+        assert flow.final is None and flow.evaluation_ready
+        assert flow.train_button.instate(["!disabled"]) and not flow.record_button.winfo_ismapped()
+        assert flow.request["saved_evaluation"] and len(flow.request["dataset"]["final"]) == 8
         flow.close()
         main.update()
         root.update()
         assert main.visible_page is main.audit_page
         assert runtime.config.transcription.rumble_adapter == ""
+    finally:
+        collection.cancel()
+        root.destroy()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("DOSBOX_VOICE_UI_TEST") != "1",
+    reason="Requires an interactive Windows desktop and DOSBOX_VOICE_UI_TEST=1",
+)
+def test_gameplay_correction_review_leads_to_audited_weight_training(tmp_path, monkeypatch, request):
+    if os.environ.get("DOSBOX_VOICE_UI_CASE") != request.node.nodeid:
+        run_isolated_desktop_case(request.node.nodeid)
+        return
+    import time
+    import tkinter as tk
+    from tkinter import ttk
+    import numpy as np
+    from dosbox_voice.audio import AudioClip
+    from dosbox_voice.calibration import CalibrationController
+    from dosbox_voice.failure_recordings import FailureRecording
+    from dosbox_voice.review_ui import CalibrationWindow, FailureReviewWindow
+
+    runtime, previous = training_collection(tmp_path, monkeypatch, clips=36)
+    store = previous.store
+    for index, (reference, raw) in enumerate((
+        ("follow the changed route", "follow the change route"),
+        ("describe the arranged lanterns", "describe the arrange lanterns"),
+    )):
+        samples = np.zeros(8000, dtype=np.float32)
+        samples[2000:6000] = np.sin(np.arange(4000, dtype=np.float32) * (0.08 + index * 0.001)) * 0.2
+        store.save(FailureRecording(AudioClip(samples, 16000, 0.5), raw, runtime.config.transcription), reference)
+    collection = CalibrationController(runtime, store)
+    root = tk.Tk()
+    try:
+        parent = ttk.Frame(root)
+        parent.pack(fill="both", expand=True)
+        main = CalibrationWindow(root, collection, parent=parent, activate=lambda _: pytest.fail("No candidate exists"))
+        review = FailureReviewWindow(root, runtime, store, on_train=main.analyze_saved)
+        review.open()
+        root.update()
+        runtime.test_state = "recording"
+        review.update()
+        assert review.train_button.instate(["disabled"])
+        runtime.test_state = "idle"
+        review.update()
+        review.train_button.invoke()
+        deadline = time.monotonic() + 5
+        while collection.auditing and time.monotonic() < deadline:
+            collection.poll()
+            main.update()
+            root.update()
+            time.sleep(0.01)
+        assert collection.audit_report.recommendation == "tuning"
+        assert collection.round == 0 and not collection.history
+        main.recommended_button.invoke()
+        flow = collection.training
+        assert flow is not None and flow.process is None
+        assert len(flow.request["dataset"]["train"]) >= 20
+        assert len(flow.request["dataset"]["development"]) >= 8
+        assert flow.request["dataset"]["train"][0]["store"] == str(store.root)
+        assert flow.final is None and len(flow.request["dataset"]["final"]) == 8
+        assert "No new recordings" in flow.plan_text and flow.evaluation_ready
+        assert runtime.config.transcription.rumble_adapter == ""
+        flow.close()
+        review.close()
     finally:
         collection.cancel()
         root.destroy()
@@ -1535,7 +1783,7 @@ def test_real_tray_and_settings_window(tmp_path: Path, monkeypatch, request) -> 
         calls.append("prepare")
         return SimpleNamespace(model=config.model)
 
-    def create_controller(config):
+    def create_controller(config, **kwargs):
         controller = real_controller(config, app_factory=FakeApp, prepare=prepare)
         controllers.append(controller)
         return controller
@@ -2298,7 +2546,7 @@ def test_saving_model_and_allowlist_gates_restart(tmp_path, monkeypatch, request
         preparations.append(profile)
         return manager(profile).prepare(output=output)
 
-    def create_controller(saved):
+    def create_controller(saved, **kwargs):
         controller = real_controller(saved, app_factory=FakeApp, prepare=prepare)
         controllers.append(controller)
         return controller
@@ -2643,7 +2891,7 @@ def test_icon_failure_is_visible_and_never_starts_voice_input(tmp_path: Path, mo
     monkeypatch.setattr(pystray, "Icon", FailingIcon)
     monkeypatch.setattr(
         tray, "RuntimeController",
-        lambda config: real_controller(config, app_factory=unexpected_app),
+        lambda config, **kwargs: real_controller(config, app_factory=unexpected_app),
     )
     monkeypatch.setattr(messagebox, "showerror", lambda title, text, **kwargs: errors.append(text))
 

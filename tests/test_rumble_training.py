@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from dataclasses import asdict, replace
@@ -10,7 +11,7 @@ from dosbox_voice.audio import AudioClip
 from dosbox_voice.configuration import ConfigError, TranscriptionConfig, validate_transcription_profile
 from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingStore
 from dosbox_voice.rumble_training import (
-    TrainingError, atomic_json, evaluation_gate, read_example, split_collection, verify_adapter,
+    TrainingError, atomic_json, evaluation_gate, read_example, read_json, split_collection, validate_dataset, verify_adapter,
 )
 
 
@@ -27,6 +28,181 @@ def collection(tmp_path, count=28):
         key = store.save(recording(index, text), text)
         evidence.append({"key": key, "reference": text, "source": text, "eligible": True})
     return store, evidence
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_atomic_status_write_retries_windows_sharing_conflicts(tmp_path, monkeypatch, winerror):
+    from dosbox_voice import rumble_training
+
+    path = tmp_path / "status.json"
+    atomic_json(path, {"step": 0})
+    replace_file = Path.replace
+    calls, delays = [], []
+
+    def replace_with_conflict(temporary, destination):
+        calls.append(destination)
+        if len(calls) <= 2:
+            error = PermissionError("temporarily in use")
+            error.winerror = winerror
+            raise error
+        return replace_file(temporary, destination)
+
+    monkeypatch.setattr(Path, "replace", replace_with_conflict)
+    monkeypatch.setattr(rumble_training.time, "sleep", delays.append)
+    atomic_json(path, {"step": 1})
+    assert json.loads(path.read_text()) == {"step": 1}
+    assert len(calls) == 3 and delays == [0.025, 0.025]
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("winerror,attempts", [(5, 20), (32, 20), (33, 20), (None, 1), (112, 1)])
+def test_atomic_status_write_reports_persistent_or_unrelated_errors_and_keeps_old_json(tmp_path, monkeypatch, winerror, attempts):
+    from dosbox_voice import rumble_training
+
+    path = tmp_path / "status.json"
+    atomic_json(path, {"step": 0})
+    calls = []
+
+    def denied(temporary, destination):
+        calls.append(destination)
+        error = OSError("write denied")
+        error.winerror = winerror
+        raise error
+
+    monkeypatch.setattr(Path, "replace", denied)
+    monkeypatch.setattr(rumble_training.time, "sleep", lambda _: None)
+    with pytest.raises(OSError, match="write denied"):
+        atomic_json(path, {"step": 1})
+    assert len(calls) == attempts and json.loads(path.read_text()) == {"step": 0}
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Reproduces Windows file-sharing replacement failure")
+def test_atomic_status_write_survives_a_real_windows_progress_reader(tmp_path, monkeypatch):
+    from threading import Event, Thread
+
+    path = tmp_path / "status.json"
+    atomic_json(path, {"step": 0})
+    reader = path.open("r", encoding="utf-8")
+    blocked = Event()
+    conflicts = []
+    replace_file = Path.replace
+
+    def replace_observed(temporary, destination):
+        try:
+            return replace_file(temporary, destination)
+        except PermissionError as exc:
+            conflicts.append(exc.winerror)
+            blocked.set()
+            raise
+
+    def release_reader():
+        if blocked.wait(timeout=5):
+            reader.close()
+
+    releaser = Thread(target=release_reader)
+    monkeypatch.setattr(Path, "replace", replace_observed)
+    releaser.start()
+    try:
+        atomic_json(path, {"step": 1})
+    finally:
+        reader.close()
+        releaser.join(timeout=5)
+    assert conflicts and set(conflicts) <= {5, 32, 33}
+    assert not releaser.is_alive()
+    assert json.loads(path.read_text()) == {"step": 1}
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33, None])
+def test_status_read_retries_transient_windows_locks_including_crt_eacces(tmp_path, monkeypatch, winerror):
+    from dosbox_voice import rumble_training
+
+    path = tmp_path / "status.json"
+    atomic_json(path, {"state": "training"})
+    read_text = Path.read_text
+    calls, delays = [], []
+
+    def read_with_conflict(source, *args, **kwargs):
+        calls.append(source)
+        if len(calls) <= 2:
+            error = PermissionError(errno.EACCES, "temporarily in use")
+            if winerror is not None:
+                error.winerror = winerror
+            raise error
+        return read_text(source, *args, **kwargs)
+
+    if winerror is None and os.name != "nt":
+        pytest.skip("CRT EACCES retry is Windows-only")
+    monkeypatch.setattr(Path, "read_text", read_with_conflict)
+    monkeypatch.setattr(rumble_training.time, "sleep", delays.append)
+    assert read_json(path) == {"state": "training"}
+    assert len(calls) == 3 and delays == [0.025, 0.025]
+
+
+@pytest.mark.parametrize("locked", [True, False])
+def test_status_read_bounds_permanent_locks_and_does_not_retry_other_errors(tmp_path, monkeypatch, locked):
+    from dosbox_voice import rumble_training
+
+    calls = []
+
+    def unreadable(source, *args, **kwargs):
+        calls.append(source)
+        error = PermissionError("locked") if locked else OSError("disk failure")
+        error.winerror = 32 if locked else 1117
+        raise error
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    monkeypatch.setattr(rumble_training.time, "sleep", lambda _: None)
+    with pytest.raises(OSError, match="locked" if locked else "disk failure"):
+        read_json(tmp_path / "status.json")
+    assert len(calls) == (20 if locked else 1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Reproduces Windows CRT EACCES on progress-file reads")
+def test_status_read_survives_a_real_windows_exclusive_file_lock(tmp_path, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+    from threading import Event, Thread
+
+    path = tmp_path / "status.json"
+    atomic_json(path, {"state": "training"})
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
+    assert handle != ctypes.c_void_p(-1).value, ctypes.WinError(ctypes.get_last_error())
+    blocked, closed = Event(), Event()
+    errors = []
+    read_text = Path.read_text
+
+    def read_observed(source, *args, **kwargs):
+        try:
+            return read_text(source, *args, **kwargs)
+        except PermissionError as exc:
+            errors.append(exc)
+            blocked.set()
+            raise
+
+    def release_lock():
+        blocked.wait(timeout=5)
+        if kernel32.CloseHandle(handle):
+            closed.set()
+
+    monkeypatch.setattr(Path, "read_text", read_observed)
+    releaser = Thread(target=release_lock)
+    releaser.start()
+    try:
+        assert read_json(path) == {"state": "training"}
+    finally:
+        releaser.join(timeout=6)
+    assert errors and errors[0].errno == errno.EACCES
+    assert closed.is_set() and not releaser.is_alive()
 
 
 def test_dataset_rechecks_labels_excludes_faults_and_separates_audio_and_families(tmp_path):
@@ -57,6 +233,51 @@ def test_identical_audio_and_ambiguous_labels_cannot_make_a_training_set(tmp_pat
         evidence.append({"key": key, "reference": text, "source": text, "eligible": True})
     with pytest.raises(TrainingError, match="Available.*0 train, 0 development"):
         split_collection(store, evidence)
+
+
+def test_saved_evaluation_holds_out_entire_contexts_and_does_not_change_recordings(tmp_path):
+    store, evidence = collection(tmp_path, 45)
+    for start in range(0, 45, 3):
+        for item in evidence[start:start + 3]:
+            item["source"] = f"context {start}"
+    before = {path.name: path.read_bytes() for path in store.root.iterdir()}
+    dataset = split_collection(store, evidence, reserve_evaluation=True)
+    validate_dataset(dataset, tempo=False, saved=True)
+    assert len(dataset["final"]) == 8 and len(dataset["train"]) >= 20
+    owners = {}
+    for name, rows in dataset.items():
+        for row in rows:
+            assert owners.setdefault(row["source"], name) == name
+    assert split_collection(store, evidence, reserve_evaluation=True) == dataset
+    assert {path.name: path.read_bytes() for path in store.root.iterdir()} == before
+    overlapping = {name: [dict(row) for row in rows] for name, rows in dataset.items()}
+    overlapping["train"][0]["source"] = overlapping["final"][0]["source"]
+    with pytest.raises(TrainingError, match="contexts leaked"):
+        validate_dataset(overlapping, tempo=False, saved=True)
+
+
+def test_existing_pace_pairs_can_be_held_out_without_relabelling_old_audio(tmp_path):
+    from dosbox_voice.tempo_diagnostics import tempo_prompts, prompt_label
+    store, evidence = collection(tmp_path, 40)
+    for index, prompt in enumerate(tempo_prompts(set(), set())):
+        key = store.save(replace(recording(index + 40, prompt["text"]), tempo=prompt_label(prompt)), prompt["text"])
+        evidence.append({"key": key, "reference": prompt["text"], "source": prompt["source"], "eligible": True})
+    dataset = split_collection(store, evidence, reserve_evaluation=True)
+    validate_dataset(dataset, tempo=True, saved=True)
+    final = dataset["final"]
+    assert sum(row.get("tempo_condition") == "faster" for row in final) == 2
+    assert sum(row.get("tempo_condition") == "varied" for row in final) == 2
+    assert sum(row.get("tempo_condition") == "natural" for row in final) >= 1
+    assert any("tempo_condition" not in row for row in final)
+    assert any(row.get("tempo_condition") == "faster" for row in dataset["train"])
+    with pytest.raises(TrainingError, match="Pace evaluation"):
+        validate_dataset(dataset, tempo=True, saved=False)
+
+
+def test_saved_evaluation_cannot_be_taken_from_the_minimum_training_development_set(tmp_path):
+    store, evidence = collection(tmp_path)
+    with pytest.raises(TrainingError, match="saved evaluation clips.*held out"):
+        split_collection(store, evidence, reserve_evaluation=True)
 
 
 @pytest.mark.parametrize("change", [{"wer": 0.3}, {"correct": 4}, {"broad_wer": 0.21}, {"broad_correct": 2}])

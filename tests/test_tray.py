@@ -6,9 +6,24 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from dosbox_voice.configuration import AppConfig
-from dosbox_voice.tray import RuntimeController
+from dosbox_voice.tray import RuntimeController, _notification_text
 from dosbox_voice.app import PreviewError, PreviewEvent, SpeechPreview
 from dosbox_voice.mapping import TextAction
+
+
+@pytest.mark.parametrize("message", [
+    "VOICE LEARNING: Current model retained.",
+    "A" * 255,
+    "VOICE LEARNING: Current model retained. " + "Raw comparison details. " * 20,
+    "VOICE LEARNING: " + "\U0001f399" * 150,
+])
+def test_result_notification_fits_windows_including_supplementary_unicode(message):
+    notification = _notification_text(message)
+    assert len(notification.encode("utf-16-le")) <= 510
+    if len(message.encode("utf-16-le")) <= 510:
+        assert notification == message
+    else:
+        assert notification.endswith("...") and message.startswith(notification[:-3])
 
 
 def poll_until(controller, predicate) -> list[str]:
@@ -47,6 +62,172 @@ def test_start_pause_resume_and_quit() -> None:
     controller.quit()
     poll_until(controller, lambda: controller.worker is None)
     assert controller.quitting
+
+
+def test_dosbox_presence_loads_and_absence_unloads_at_thirty_seconds():
+    clock, running = [0.0], [False]
+    controller = RuntimeController(
+        AppConfig(), app_factory=FakeApp, clock=lambda: clock[0],
+        process_probe=lambda: running[0],
+    )
+    try:
+        controller.restart(controller.config)
+        controller.poll()
+        assert controller.worker is None
+        assert controller.status == "Waiting for DOSBox (model unloaded)"
+        running[0], clock[0] = True, 2.0
+        poll_until(controller, lambda: controller.status == "Ready")
+        first = controller.worker
+        running[0], clock[0] = False, 4.0
+        controller.poll()
+        clock[0] = 33.999
+        controller.poll()
+        assert not controller.stop_event.is_set()
+        clock[0] = 34.0
+        poll_until(controller, lambda: controller.worker is None)
+        assert controller.status == "Waiting for DOSBox (model unloaded)"
+        running[0], clock[0] = True, 36.0
+        poll_until(controller, lambda: controller.status == "Ready")
+        assert controller.worker is not first
+    finally:
+        controller.quit()
+        poll_until(controller, lambda: controller.worker is None)
+
+
+@pytest.mark.parametrize("pin", ["test", "manual", "calibration", "review"])
+def test_explicit_activity_keeps_runtime_available_without_dosbox(pin):
+    clock = [0.0]
+    controller = RuntimeController(
+        AppConfig(), app_factory=FakeApp, clock=lambda: clock[0],
+        process_probe=lambda: False,
+    )
+    event = {
+        "test": controller.preview_mode, "calibration": controller.automatic_recording,
+        "review": controller.review_pause_event,
+    }.get(pin)
+    if event is not None:
+        event.set()
+    else:
+        controller.keep_loaded = True
+    try:
+        controller.restart(controller.config)
+        poll_until(controller, lambda: controller.status == "Ready")
+        clock[0] = 100.0
+        controller.poll()
+        assert not controller.stop_event.is_set()
+        if event is not None:
+            event.clear()
+        else:
+            controller.keep_loaded = False
+        controller.poll()
+        clock[0] = 129.999
+        controller.poll()
+        assert not controller.stop_event.is_set()
+        clock[0] = 130.0
+        poll_until(controller, lambda: controller.worker is None)
+    finally:
+        controller.quit()
+        poll_until(controller, lambda: controller.worker is None)
+
+
+def test_game_relaunch_resets_idle_timer_and_busy_utterance_finishes_before_unload():
+    clock, running = [0.0], [True]
+    controller = RuntimeController(
+        AppConfig(), app_factory=FakeApp, clock=lambda: clock[0],
+        process_probe=lambda: running[0],
+    )
+    try:
+        controller.restart(controller.config)
+        poll_until(controller, lambda: controller.status == "Ready")
+        running[0], clock[0] = False, 2.0
+        controller.poll()
+        running[0], clock[0] = True, 30.0
+        controller.poll()
+        running[0], clock[0] = False, 32.0
+        controller.poll()
+        clock[0] = 61.999
+        controller.poll()
+        assert not controller.stop_event.is_set()
+        controller.current_app.busy = True
+        clock[0] = 62.0
+        controller.poll()
+        assert not controller.stop_event.is_set()
+        controller.current_app.busy = False
+        poll_until(controller, lambda: controller.worker is None)
+    finally:
+        controller.quit()
+        poll_until(controller, lambda: controller.worker is None)
+
+
+def test_process_probe_failure_is_visible_and_never_treated_as_no_dosbox():
+    from dosbox_voice.foreground import ForegroundError
+
+    clock, error = [0.0], [False]
+
+    def probe():
+        if error[0]:
+            raise ForegroundError("snapshot denied")
+        return False
+
+    controller = RuntimeController(
+        AppConfig(), app_factory=FakeApp, clock=lambda: clock[0], process_probe=probe,
+    )
+    try:
+        error[0] = True
+        controller.restart(controller.config)
+        messages = poll_until(controller, lambda: controller.status == "Ready")
+        messages.extend(controller.poll())
+        assert sum("ERROR:" in message and "snapshot denied" in message for message in messages) == 1
+        clock[0] = 100.0
+        assert not any("ERROR:" in message for message in controller.poll())
+        assert not controller.stop_event.is_set()
+        error[0], clock[0] = False, 102.0
+        controller.poll()
+        assert any("monitoring recovered" in message for message in controller.poll())
+        clock[0] = 132.0
+        poll_until(controller, lambda: controller.worker is None)
+    finally:
+        controller.quit()
+        poll_until(controller, lambda: controller.worker is None)
+
+
+def test_preparation_without_dosbox_returns_to_unloaded_waiting_state():
+    prepared, apps = [], []
+
+    def factory(*args, **kwargs):
+        apps.append(True)
+        return FakeApp(*args, **kwargs)
+
+    controller = RuntimeController(
+        AppConfig(), app_factory=factory, process_probe=lambda: False,
+        prepare=lambda config, **kwargs: prepared.append(config.model) or SimpleNamespace(model=config.model),
+    )
+    controller.restart(controller.config, prepare=True)
+    poll_until(controller, lambda: prepared and controller.worker is None)
+    assert prepared == ["tiny.en"] and apps == []
+    assert controller.status == "Waiting for DOSBox (model unloaded)"
+    controller.quit()
+
+
+def test_presence_changes_do_not_retry_a_failed_model_without_explicit_restart():
+    clock, running, calls = [0.0], [True], []
+
+    def fail(*args, **kwargs):
+        calls.append(True)
+        raise RuntimeError("model unavailable")
+
+    controller = RuntimeController(
+        AppConfig(), app_factory=fail, process_probe=lambda: running[0],
+        clock=lambda: clock[0],
+    )
+    controller.restart(controller.config)
+    poll_until(controller, lambda: controller.worker is None and controller.status == "Error")
+    running[0], clock[0] = False, 2.0
+    controller.poll()
+    running[0], clock[0] = True, 4.0
+    controller.poll()
+    assert len(calls) == 1 and controller.status == "Error"
+    controller.quit()
 
 
 def test_restart_waits_for_old_worker_cleanup() -> None:

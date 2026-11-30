@@ -1,4 +1,4 @@
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, Future
 from dataclasses import replace
 from threading import Event
 
@@ -8,7 +8,9 @@ import pytest
 from dosbox_voice.audio import AudioClip
 from dosbox_voice.configuration import TranscriptionConfig
 from dosbox_voice.failure_recordings import FailureRecording, FailureRecordingError, FailureRecordingStore
-from dosbox_voice.recording_audit import ENDING_CONTRASTS, audit_recordings, validate_audit
+from dosbox_voice.recording_audit import (
+    ENDING_CONTRASTS, CorrectionTrainingMonitor, audit_recordings, validate_audit,
+)
 from dosbox_voice.tempo_diagnostics import TempoLabel, audio_timing, prompt_label, tempo_prompts
 
 
@@ -137,6 +139,99 @@ def ending_corpus(store):
 
 def audit(store, **kwargs):
     return audit_recordings(store, PROFILE, seen=set(), lineage=[], stop=Event(), **kwargs)
+
+
+def test_confirmed_corrections_offer_real_training_without_changing_recordings(tmp_path):
+    store = FailureRecordingStore(tmp_path)
+    for index in range(28):
+        save_clip(store, f"inspect object {index}")
+    save_clip(store, "follow the changed route", "follow the change route")
+    save_clip(store, "describe the arranged lanterns", "describe the arrange lanterns")
+    original = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    monitor = CorrectionTrainingMonitor(store)
+    try:
+        monitor.request(PROFILE)
+        assert monitor.poll(PROFILE) is None
+        monitor._future.result(timeout=5)
+        report = monitor.poll(PROFILE)
+        assert report.recommendation == "tuning"
+        assert report.stats["training"] >= 20 and report.stats["development"] >= 8
+        assert len(report.evidence) == 30
+        monitor.request(PROFILE)
+        assert monitor.poll(PROFILE) is None and monitor._future is None
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == original
+    finally:
+        monitor.close()
+
+
+@pytest.mark.parametrize("change", ["new-correction", "profile", "recordings"])
+def test_correction_readiness_does_not_offer_stale_results(tmp_path, monkeypatch, change):
+    from unittest.mock import Mock
+
+    store = FailureRecordingStore(tmp_path)
+    report = replace(audit(store), recommendation="tuning")
+    future = Future()
+    executor = Mock()
+    executor.submit.return_value = future
+    monkeypatch.setattr("dosbox_voice.recording_audit.ThreadPoolExecutor", Mock(return_value=executor))
+    monitor = CorrectionTrainingMonitor(store)
+    try:
+        monitor.request(PROFILE)
+        monitor.poll(PROFILE)
+        current = PROFILE
+        if change == "new-correction":
+            monitor.request(PROFILE)
+            assert executor.submit.call_args.kwargs["stop"].is_set()
+        elif change == "profile":
+            current = replace(PROFILE, context="new game vocabulary")
+        else:
+            save_clip(store, "open the gate")
+        future.set_result(report)
+        assert monitor.poll(current) is None
+        assert not monitor._offered
+    finally:
+        monitor.close()
+    executor.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
+
+def test_correction_readiness_preserves_audit_gates_and_surfaces_failures(tmp_path):
+    store = FailureRecordingStore(tmp_path)
+    save_clip(store, "open the gate", "open a gate")
+    monitor = CorrectionTrainingMonitor(store)
+    try:
+        monitor.request(TranscriptionConfig())
+        assert monitor.poll(TranscriptionConfig()) is None and monitor._future is None
+        monitor.request(PROFILE)
+        monitor.poll(PROFILE)
+        monitor._future.result(timeout=5)
+        assert monitor.poll(PROFILE) is None and not monitor._offered
+        failed = Future()
+        failed.set_exception(FailureRecordingError("saved audio unavailable"))
+        monitor._future = failed
+        with pytest.raises(FailureRecordingError, match="saved audio unavailable"):
+            monitor.poll(PROFILE)
+    finally:
+        monitor.close()
+
+
+def test_automatic_monitor_reaudits_new_corrections_and_checks_saved_evaluation_readiness(tmp_path):
+    store = FailureRecordingStore(tmp_path)
+    for index in range(36):
+        save_clip(store, f"inspect object {index}")
+    save_clip(store, "follow the changed route", "follow the change route")
+    save_clip(store, "describe the arranged lanterns", "describe the arrange lanterns")
+    monitor = CorrectionTrainingMonitor(store, repeat=True)
+    try:
+        for expected in (38, 39):
+            monitor.request(PROFILE)
+            monitor.poll(PROFILE)
+            monitor._future.result(timeout=5)
+            report = monitor.poll(PROFILE)
+            assert report is not None and len(report.evidence) == expected
+            assert report.stats["training"] >= 20 and report.stats["development"] >= 8
+            save_clip(store, f"additional correction {expected}")
+    finally:
+        monitor.close()
 
 
 def test_audit_is_read_only_separates_artifacts_and_tests_transfer_not_recycled_context(tmp_path):

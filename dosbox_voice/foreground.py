@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from dosbox_voice.configuration import DOSBOX_EXECUTABLES
+
 
 class ForegroundError(RuntimeError):
     """Raised when the foreground process cannot be inspected."""
@@ -109,6 +111,53 @@ class WindowsForegroundInspector:
             user32.GetWindowTextW(hwnd, title_buffer, title_length + 1)
         path = Path(path_buffer.value)
         return ForegroundProcess(pid.value, path.name, path, title_buffer.value)
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = (
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", wintypes.WPARAM),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    )
+
+
+def dosbox_running() -> bool:
+    """Inspect all processes, including minimized and background DOSBox windows."""
+    if sys.platform != "win32":
+        raise ForegroundError("DOSBox process monitoring is supported only on Windows")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for name in ("Process32FirstW", "Process32NextW"):
+        function = getattr(kernel32, name)
+        function.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+        function.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snapshot == ctypes.c_void_p(-1).value:
+        raise ForegroundError(_last_error("Could not enumerate DOSBox processes"))
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        available = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while available:
+            if entry.szExeFile.casefold() in DOSBOX_EXECUTABLES:
+                return True
+            available = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ForegroundError(_last_error("Could not read the DOSBox process list"))
+        return False
+    finally:
+        if not kernel32.CloseHandle(snapshot) and sys.exc_info()[0] is None:
+            raise ForegroundError(_last_error("Could not close the DOSBox process snapshot"))
 
 
 class TargetGuard:

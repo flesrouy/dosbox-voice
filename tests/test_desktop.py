@@ -82,3 +82,15 @@ def test_console_output_is_logged_and_errors_never_open_dialogs(tmp_path, monkey
     assert "ERROR: diagnostic" in log.read_text(encoding="utf-8")
     assert "ERROR: diagnostic" in output.getvalue()
     assert not messages
+
+
+def test_speech_worker_entrypoint_bypasses_gui_and_regular_startup(tmp_path, monkeypatch):
+    from dosbox_voice import speech_worker
+
+    log, messages = configure_desktop(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(speech_worker, "run_worker", lambda port: calls.append(port) or 0)
+    monkeypatch.setattr(desktop.cli, "main", lambda args: calls.append("unexpected CLI"))
+    assert desktop.run_desktop(["--speech-worker", "1234"]) == 0
+    assert calls == [1234] and messages == []
+    assert not log.exists()
