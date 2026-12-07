@@ -1,6 +1,9 @@
 from concurrent.futures import CancelledError, Future
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from itertools import count
 from threading import Event
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -15,6 +18,16 @@ from dosbox_voice.tempo_diagnostics import TempoLabel, audio_timing, prompt_labe
 
 
 PROFILE = TranscriptionConfig(model="rumble", compute_type="float32")
+
+
+@pytest.fixture(autouse=True)
+def recording_clock(monkeypatch):
+    # Recent-clip assertions require chronological saves, even on coarse clocks.
+    ticks = count()
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    clock = Mock(wraps=datetime)
+    clock.now.side_effect = lambda tz: (start + timedelta(seconds=next(ticks))).astimezone(tz)
+    monkeypatch.setattr("dosbox_voice.failure_recordings.datetime", clock)
 
 
 def save_clip(store, reference, transcript=None, *, profile=PROFILE, error="", tempo=None, span=4000):
@@ -166,8 +179,6 @@ def test_confirmed_corrections_offer_real_training_without_changing_recordings(t
 
 @pytest.mark.parametrize("change", ["new-correction", "profile", "recordings"])
 def test_correction_readiness_does_not_offer_stale_results(tmp_path, monkeypatch, change):
-    from unittest.mock import Mock
-
     store = FailureRecordingStore(tmp_path)
     report = replace(audit(store), recommendation="tuning")
     future = Future()
