@@ -1,10 +1,30 @@
 param(
     [string]$Tag = "",
-    [string]$Python = ""
+    [string]$Python = "",
+    [string]$InnoSetup = ""
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
+if (-not $InnoSetup) {
+    $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($compiler) {
+        $InnoSetup = $compiler.Source
+    } else {
+        foreach ($directory in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA "Programs"))) {
+            if ($directory) {
+                $candidate = Join-Path $directory "Inno Setup 6\ISCC.exe"
+                if (Test-Path -LiteralPath $candidate) {
+                    $InnoSetup = $candidate
+                    break
+                }
+            }
+        }
+    }
+}
+if (-not $InnoSetup -or -not (Test-Path -LiteralPath $InnoSetup -PathType Leaf)) {
+    throw "Inno Setup 6 is required. Install it or pass -InnoSetup with the ISCC.exe path."
+}
 if (-not $Python) {
     if (Test-Path -LiteralPath ".venv-benchmark\Scripts\python.exe") {
         $Python = (Resolve-Path -LiteralPath ".venv-benchmark\Scripts\python.exe").Path
@@ -41,7 +61,7 @@ $env:HF_HUB_OFFLINE = "1"
 $env:TRANSFORMERS_OFFLINE = "1"
 & $Python -m PyInstaller --noconfirm --clean --log-level WARN dosbox-voice.spec
 if ($LASTEXITCODE) { throw "Portable build failed. Resolve file locks in the existing drop; do not move it." }
-$packageArgs = @("scripts\release.py", "package")
+$packageArgs = @("scripts\release.py", "package", "--iscc", $InnoSetup)
 if ($Tag) { $packageArgs += @("--tag", $Tag) }
 & $Python @packageArgs
 if ($LASTEXITCODE) { throw "Release packaging or extracted-app verification failed." }

@@ -6,6 +6,34 @@ It is not an emulator fork and uses no cloud API or API key.
 
 ## Setup
 
+### Installed Windows app (recommended)
+
+Download **DOSBox-Voice-\<version\>-windows-x64-setup.exe** from
+[GitHub Releases](https://github.com/flesrouy/dosbox-voice/releases) and run it.
+No administrator access or Python installation is required. Setup installs to
+`%LOCALAPPDATA%\Programs\DOSBox Voice`, adds Start menu shortcuts, and offers
+a desktop shortcut (selected by default). Launch **DOSBox Voice** from either
+shortcut. It does not register automatic startup or download models.
+
+Run a newer setup executable to upgrade in the same location; close the app
+when prompted. Uninstall through Windows **Installed apps** or the Start menu
+shortcut. Upgrades and uninstall preserve user data:
+
+| Data | Stable location |
+| --- | --- |
+| Settings | `%APPDATA%\dosbox-voice\config.toml` |
+| Calibration and gameplay recordings/corrections | `%LOCALAPPDATA%\dosbox-voice\failure-recordings` |
+| Benchmark recordings/reports | `%LOCALAPPDATA%\dosbox-voice\benchmarks` |
+| Logs, prepared-model state, GPU support and trained adapters | `%LOCALAPPDATA%\dosbox-voice` |
+| Downloaded models (default Hugging Face cache) | `%USERPROFILE%\.cache\huggingface\hub` |
+
+The Start menu **DOSBox Voice data** shortcut opens the local data folder.
+Installed and portable copies reuse these same defaults regardless of their
+working directory; no recording migration is needed. Explicitly selected
+recording folders and Hugging Face cache overrides are still respected.
+Avoid running both copies at once, as they share hotkeys and user data.
+The installer is unsigned; Windows may display a reputation warning.
+
 ### Portable Windows app
 
 Open **DOSBox Voice.exe** inside the portable **DOSBox Voice** folder. No Python
@@ -1088,6 +1116,10 @@ libraries on every startup.
 
 For an equivalent local release build:
 
+Install **Inno Setup 6** (including its `ISCC.exe` compiler) first. The build
+helper finds its standard installation folder, or accepts
+`-InnoSetup "C:\path\to\ISCC.exe"`.
+
 ```powershell
 py -3.12 -m venv .venv-benchmark
 .\.venv-benchmark\Scripts\python.exe -m pip install --require-hashes -r requirements-release.lock
@@ -1096,18 +1128,23 @@ py -3.12 -m venv .venv-benchmark
 ```
 
 The helper stops only verified exact-path instances of the existing portable
-executable before rebuilding it, runs tests, creates a ZIP, and runs offline
+executable before rebuilding it, runs tests, creates a ZIP and per-user setup
+executable, and runs offline
 version/configuration/native-runtime checks on an extracted copy. It does not
 access the microphone, initialize the tray, inject keyboard input, or download
 model weights during those checks. Native-runtime checks establish packaging,
 not real inference accuracy or speed. The ZIP must be smaller than GitHub's
-2 GiB per-file limit; an oversized build fails instead of silently omitting
+2 GiB per-file limit, as must the setup executable; an oversized build fails instead of silently omitting
 runtimes or creating split archives.
+Both packages contain the same complete app and runtimes. On its disposable
+hosted runner, the workflow also checks installation at the default path,
+shortcut targets, reinstall/upgrade, installed offline smoke checks, and
+uninstall without deleting AppData settings or recordings.
 
 Run **Actions > Windows release > Run workflow**, select the source branch,
 and enter a **Version** without the `v` prefix (for example `0.1.1`). Leave
 **Publish release** unchecked for a downloadable `windows-x64` artifact
-containing the ZIP, `SHA256SUMS.txt` and `build-info.json`. An artifact-only run
+containing the ZIP, setup executable, `SHA256SUMS.txt` and `build-info.json`. An artifact-only run
 can also leave Version blank to use the source version.
 
 To publish directly from that screen, enter a new, unused version and check

@@ -111,7 +111,26 @@ def smoke(app: Path, expected: str) -> None:
             raise RuntimeError("Smoke checks unexpectedly created model-cache files.")
 
 
-def package(tag: str = "") -> Path:
+def installer(app: Path, value: str, compiler: str) -> Path:
+    output = ROOT / "dist" / "release"
+    setup = output / f"DOSBox-Voice-{value}-windows-x64-setup.exe"
+    setup.unlink(missing_ok=True)
+    subprocess.run(
+        [
+            compiler, "/Q", f"/DAppVersion={value}", f"/DSourceDir={app}",
+            f"/DReleaseDir={output}", str(ROOT / "scripts" / "installer.iss"),
+        ],
+        cwd=ROOT, check=True, timeout=1800,
+    )
+    if not setup.is_file() or not setup.stat().st_size:
+        raise ValueError("Installer compiler did not produce a setup executable.")
+    if setup.stat().st_size >= ASSET_LIMIT:
+        setup.unlink()
+        raise ValueError("Setup executable exceeds GitHub's 2 GiB asset limit.")
+    return setup
+
+
+def package(tag: str = "", compiler: str = "ISCC.exe") -> Path:
     value = version(tag)
     app = ROOT / "dist" / "DOSBox Voice"
     if not (app / "DOSBox Voice.exe").is_file():
@@ -131,7 +150,8 @@ def package(tag: str = "") -> Path:
             for path in [
                 *sorted((ROOT / "dosbox_voice").glob("*.py")),
                 *sorted((ROOT / "scripts").glob("*.py")),
-                ROOT / "scripts" / "build-release.ps1",
+                *sorted((ROOT / "scripts").glob("*.iss")),
+                *sorted((ROOT / "scripts").glob("*.ps1")),
                 ROOT / "dosbox-voice.spec", ROOT / "pyproject.toml",
             ] if path.is_file()
         },
@@ -159,12 +179,14 @@ def package(tag: str = "") -> Path:
         with zipfile.ZipFile(archive) as source:
             source.extractall(directory)
         smoke(Path(directory) / "DOSBox Voice", value)
+    setup = installer(app, value, compiler)
     shutil.copyfile(app / "build-info.json", output / "build-info.json")
     (output / "SHA256SUMS.txt").write_text(
-        "".join(f"{sha256(path)}  {path.name}\n" for path in (archive, output / "build-info.json")),
+        "".join(f"{sha256(path)}  {path.name}\n" for path in (archive, setup, output / "build-info.json")),
         encoding="ascii",
     )
     print(f"Verified release: {archive} ({archive.stat().st_size} bytes)")
+    print(f"Built installer: {setup} ({setup.stat().st_size} bytes)")
     return archive
 
 
@@ -172,13 +194,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["prepare", "validate", "package"])
     parser.add_argument("--tag", default="")
+    parser.add_argument("--iscc", default="ISCC.exe", help="Inno Setup 6 compiler executable")
     args = parser.parse_args()
     if args.command == "prepare":
         print(prepare(args.tag))
     elif args.command == "validate":
         print(version(args.tag))
     else:
-        package(args.tag)
+        package(args.tag, args.iscc)
 
 
 if __name__ == "__main__":
