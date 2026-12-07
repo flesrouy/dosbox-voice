@@ -75,10 +75,21 @@ jobs:
           if ($LASTEXITCODE) { throw "Locked dependency installation failed." }
           python -m pip install --no-deps --no-build-isolation .
           if ($LASTEXITCODE) { throw "Project installation failed." }
-      - name: Test, build and verify extracted portable ZIP
+      - name: Locate Inno Setup 6
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $compiler)) { throw "Runner is missing Inno Setup 6." }
+          "INNO_SETUP=$compiler" >> $env:GITHUB_ENV
+      - name: Test, build and verify portable ZIP and installer
         env:
           RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
-        run: .\scripts\build-release.ps1 -Tag $env:RELEASE_TAG
+        run: .\scripts\build-release.ps1 -Tag $env:RELEASE_TAG -InnoSetup $env:INNO_SETUP
+      - name: Verify installed app, shortcuts, upgrade and uninstall
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          .\scripts\test-installer.ps1 -Setup "dist\release\DOSBox-Voice-$version-windows-x64-setup.exe" -Version $version
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -129,7 +140,7 @@ jobs:
           }
           $arguments = @("release", "create", $env:RELEASE_TAG, "--verify-tag", "--draft",
             "--title", "DOSBox Voice $env:RELEASE_TAG",
-            "--notes", "Windows x64 CPU portable app. Extract the entire ZIP and run DOSBox Voice.exe; keep _internal beside it. Model weights are not bundled: use Prepare saved model. See the included README for optional GPU setup. Unsigned build; Windows may display a reputation warning.")
+            "--notes", "Windows x64 CPU app: run the setup executable for a stable per-user installation with Start menu and desktop shortcuts, or extract the portable ZIP. Settings and recordings stay in AppData across upgrades and uninstall. Model weights are not bundled: use Prepare saved model. See the included README for optional GPU setup. Unsigned build; Windows may display a reputation warning.")
           if ($env:RELEASE_TAG -match '(a|b|rc)\d+$') { $arguments += "--prerelease" }
           gh @arguments @files
           if ($LASTEXITCODE) { throw "Release creation failed; existing releases are never overwritten." }

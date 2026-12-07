@@ -1,4 +1,5 @@
 import json
+import subprocess
 import zipfile
 
 import pytest
@@ -20,6 +21,13 @@ def project(tmp_path, monkeypatch):
     (app / "_internal" / "runtime.dll").write_bytes(b"runtime")
     monkeypatch.setattr(release.importlib.metadata, "version", lambda name: "2.15.0+cpu")
     monkeypatch.setattr(release.subprocess, "check_output", lambda *args, **kwargs: "commit\n")
+
+    def installer(app, value, compiler):
+        setup = tmp_path / "dist" / "release" / f"DOSBox-Voice-{value}-windows-x64-setup.exe"
+        setup.write_bytes(b"setup")
+        return setup
+
+    monkeypatch.setattr(release, "installer", installer)
     return tmp_path
 
 
@@ -87,6 +95,67 @@ def test_package_checks_extracted_drop_and_writes_checksums(project, monkeypatch
     assert metadata["version"] == expected
     assert metadata["bundled_cuda"] is False
     assert f"{release.sha256(archive)}  {archive.name}" in (archive.parent / "SHA256SUMS.txt").read_text()
+    setup = archive.parent / f"DOSBox-Voice-{expected}-windows-x64-setup.exe"
+    assert f"{release.sha256(setup)}  {setup.name}" in (archive.parent / "SHA256SUMS.txt").read_text()
+
+
+def test_installer_compiles_complete_drop_and_rejects_stale_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "ROOT", tmp_path)
+    output = tmp_path / "dist" / "release"
+    output.mkdir(parents=True)
+    setup = output / "DOSBox-Voice-1.2.3-windows-x64-setup.exe"
+    setup.write_bytes(b"stale")
+    app = tmp_path / "dist" / "DOSBox Voice"
+    calls = []
+
+    def compile(arguments, **options):
+        assert not setup.exists()
+        calls.append((arguments, options))
+        setup.write_bytes(b"new setup")
+
+    monkeypatch.setattr(release.subprocess, "run", compile)
+    assert release.installer(app, "1.2.3", "compiler with spaces.exe") == setup
+    assert calls == [([
+        "compiler with spaces.exe", "/Q", "/DAppVersion=1.2.3",
+        f"/DSourceDir={app}", f"/DReleaseDir={output}",
+        str(tmp_path / "scripts" / "installer.iss"),
+    ], {"cwd": tmp_path, "check": True, "timeout": 1800})]
+    monkeypatch.setattr(release.subprocess, "run", lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match="did not produce"):
+        release.installer(app, "1.2.3", "compiler")
+    monkeypatch.setattr(release.subprocess, "run", compile)
+    monkeypatch.setattr(release, "ASSET_LIMIT", 1)
+    with pytest.raises(ValueError, match="2 GiB"):
+        release.installer(app, "1.2.3", "compiler")
+    assert not setup.exists()
+
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, "compiler")
+
+    monkeypatch.setattr(release.subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        release.installer(app, "1.2.3", "compiler")
+
+
+def test_default_user_paths_do_not_depend_on_install_or_working_directory(tmp_path, monkeypatch):
+    from dosbox_voice.benchmark import benchmark_root
+    from dosbox_voice.configuration import default_config_path
+    from dosbox_voice.desktop import desktop_log_path
+    from dosbox_voice.failure_recordings import FailureRecordingStore
+    from dosbox_voice.transcription import default_model_state_path
+
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(roaming))
+    for directory in (tmp_path / "portable", local / "Programs" / "DOSBox Voice"):
+        directory.mkdir(parents=True)
+        monkeypatch.chdir(directory)
+        assert default_config_path() == roaming / "dosbox-voice" / "config.toml"
+        assert FailureRecordingStore().root == local / "dosbox-voice" / "failure-recordings"
+        assert benchmark_root() == local / "dosbox-voice" / "benchmarks"
+        assert desktop_log_path() == local / "dosbox-voice" / "application.log"
+        assert default_model_state_path() == local / "dosbox-voice" / "model-prepared.json"
 
 
 def test_oversized_zip_fails_instead_of_splitting_or_publishing(project, monkeypatch):
