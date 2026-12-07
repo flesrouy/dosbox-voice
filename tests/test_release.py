@@ -182,11 +182,15 @@ def test_smoke_rejects_a_portable_drop_missing_the_local_training_template(proje
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Installer process handling requires Windows")
-@pytest.mark.parametrize("mode", ["success", "failure", "timeout", "heartbeat"])
-def test_installer_process_wait_reports_exit_and_terminates_timeouts(tmp_path, mode):
+@pytest.mark.parametrize("gui", [False, True], ids=["console", "gui"])
+@pytest.mark.parametrize("mode", ["success", "failure", "timeout", "heartbeat", "reinstall", "launch-failure"])
+def test_installer_process_wait_reports_exit_and_terminates_timeouts(tmp_path, mode, gui):
     powershell = shutil.which("pwsh") or shutil.which("powershell.exe")
     if not powershell:
         pytest.skip("PowerShell is required")
+    executable = Path(sys.executable).with_name("pythonw.exe") if gui else Path(sys.executable)
+    if not executable.is_file():
+        pytest.skip("Windowed Python is required for GUI process checks")
     child = tmp_path / "fake installer.py"
     child.write_text(
         "import os, sys, time\n"
@@ -211,11 +215,18 @@ $definition = $ast.Find({
 }, $true)
 if (-not $definition) { throw "Missing bounded installer process helper" }
 . ([scriptblock]::Create($definition.Extent.Text))
+# Simulate an unavailable shell-launch path on a noninteractive runner.
+function Start-Process { throw "Shell launch must not be used for installer verification" }
 $code = 0
 try {
     $limit = if ($Mode -eq "timeout") { 2 } elseif ($Mode -eq "heartbeat") { 25 } else { 10 }
+    if ($Mode -eq "launch-failure") { $Executable = "$Child.missing.exe" }
     Invoke-InstallerProcess -Phase "test installer" -FilePath $Executable -LogPath $Log `
         -Arguments @("`"$Child`"", "`"$Log`"", "`"$PidFile`"", $Mode) -TimeoutSeconds $limit
+    if ($Mode -eq "reinstall") {
+        Invoke-InstallerProcess -Phase "test installer" -FilePath $Executable -LogPath $Log `
+            -Arguments @("`"$Child`"", "`"$Log`"", "`"$PidFile`"", $Mode) -TimeoutSeconds $limit
+    }
 } catch {
     Write-Host $_
     $code = 1
@@ -234,7 +245,7 @@ exit $code
             powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(harness),
             "-Source", str(Path(__file__).resolve().parents[1] / "scripts" / "test-installer.ps1"),
-            "-Executable", sys.executable, "-Child", str(child),
+            "-Executable", str(executable), "-Child", str(child),
             "-Log", str(tmp_path / "installer log.txt"),
             "-PidFile", str(tmp_path / "child pid.txt"), "-Mode", mode,
         ],
@@ -242,12 +253,23 @@ exit $code
     )
     output = result.stdout + result.stderr
     assert "Installer child is still running" not in output
+    assert "Shell launch must not be used" not in output
     assert "Starting test installer" in output
-    if mode in {"success", "heartbeat"}:
+    if mode == "launch-failure":
+        assert result.returncode != 0, output
+        assert "missing.exe" in output or "cannot find the file" in output
+        assert "No process is associated" not in output
+        assert "Completed test installer" not in output
+        return
+    assert "Started test installer (PID " in output
+    if mode in {"success", "heartbeat", "reinstall"}:
         assert result.returncode == 0, output
         assert "Completed test installer" in output
         if mode == "heartbeat":
             assert output.index("Waiting for test installer") < output.index("Completed test installer")
+        if mode == "reinstall":
+            assert output.count("Started test installer (PID ") == 2
+            assert output.count("Completed test installer") == 2
     else:
         assert result.returncode != 0, output
         expected_error = "timed out after 2s" if mode == "timeout" else "exit code 7"

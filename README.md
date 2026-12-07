@@ -1141,8 +1141,10 @@ hosted runner, the workflow also checks installation at the default path,
 shortcut targets, reinstall/upgrade, installed offline smoke checks, and
 uninstall without deleting AppData settings or recordings.
 Installer verification reports each phase and logs a heartbeat every 15 seconds
-while waiting for setup or uninstall. Each installer process has a five-minute
-timeout, and the lifecycle step has a 25-minute limit. On failure, the
+while waiting for setup or uninstall. It launches executables directly without
+Windows ShellExecute to avoid blocking in the shell before entering the timed
+wait, and reports the PID as soon as the process starts. Each installer process
+has a five-minute timeout, and the lifecycle step has a 25-minute limit. On failure, the
 `build-diagnostics` artifact includes Inno Setup installation/uninstallation logs
 from `build\installer-test`; the failing process's log tail also appears in the
 workflow output.
