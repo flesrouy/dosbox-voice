@@ -21,9 +21,18 @@ function Invoke-InstallerProcess {
         [ValidateRange(1, 3600)][int]$TimeoutSeconds = 300
     )
     Write-Host "[$(Get-Date -Format o)] Starting $Phase (timeout ${TimeoutSeconds}s). Log: $LogPath"
-    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo.FileName = $FilePath
+    $process.StartInfo.Arguments = $Arguments -join " "
+    # ShellExecute can block before returning a PID, outside the bounded wait.
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.CreateNoWindow = $true
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $started = $false
     try {
+        $started = $process.Start()
+        if (-not $started) { throw "Cannot start $Phase." }
+        Write-Host "[$(Get-Date -Format o)] Started $Phase (PID $($process.Id))."
         while (-not $process.HasExited) {
             $remaining = $TimeoutSeconds * 1000 - $timer.ElapsedMilliseconds
             if ($remaining -le 0) {
@@ -38,7 +47,7 @@ function Invoke-InstallerProcess {
         }
         Write-Host "[$(Get-Date -Format o)] Completed $Phase in $([int]$timer.Elapsed.TotalSeconds)s."
     } catch {
-        if (-not $process.HasExited) {
+        if ($started -and -not $process.HasExited) {
             Stop-Process -Id $process.Id -ErrorAction Stop
             if (-not $process.WaitForExit(15000)) {
                 throw "$Phase timed out and PID $($process.Id) did not exit after termination. Log: $LogPath"
