@@ -1140,6 +1140,12 @@ Both packages contain the same complete app and runtimes. On its disposable
 hosted runner, the workflow also checks installation at the default path,
 shortcut targets, reinstall/upgrade, installed offline smoke checks, and
 uninstall without deleting AppData settings or recordings.
+Installer verification reports each phase and logs a heartbeat every 15 seconds
+while waiting for setup or uninstall. Each installer process has a five-minute
+timeout, and the lifecycle step has a 25-minute limit. On failure, the
+`build-diagnostics` artifact includes Inno Setup installation/uninstallation logs
+from `build\installer-test`; the failing process's log tail also appears in the
+workflow output.
 
 Run **Actions > Windows release > Run workflow**, select the source branch,
 and enter a **Version** without the `v` prefix (for example `0.1.1`). Leave

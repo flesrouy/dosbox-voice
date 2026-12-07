@@ -93,6 +93,7 @@ def smoke(app: Path, expected: str) -> None:
             (["--check-benchmark-runtimes"], "native runtimes verified locally"),
         ]
         for arguments, marker in checks:
+            print(f"Starting offline smoke check: {' '.join(arguments)}", flush=True)
             previous = log.read_text(encoding="utf-8") if log.exists() else ""
             try:
                 result = subprocess.run(
@@ -105,6 +106,7 @@ def smoke(app: Path, expected: str) -> None:
             text = log.read_text(encoding="utf-8") if log.exists() else ""
             if result.returncode or marker not in text[len(previous):]:
                 raise RuntimeError(f"Frozen smoke check failed: {arguments}\n{text}")
+            print(f"Completed offline smoke check: {' '.join(arguments)}", flush=True)
         if (state / "huggingface").exists() and any(
             path.is_file() for path in (state / "huggingface").rglob("*")
         ):

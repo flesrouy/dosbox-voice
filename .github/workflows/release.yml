@@ -85,6 +85,7 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
         run: .\scripts\build-release.ps1 -Tag $env:RELEASE_TAG -InnoSetup $env:INNO_SETUP
       - name: Verify installed app, shortcuts, upgrade and uninstall
+        timeout-minutes: 25
         env:
           RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
         run: |
@@ -103,7 +104,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-diagnostics
-          path: build\dosbox-voice\warn-dosbox-voice.txt
+          path: |
+            build\dosbox-voice\warn-dosbox-voice.txt
+            build\installer-test\*
           if-no-files-found: ignore
 
   publish:

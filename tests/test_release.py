@@ -1,5 +1,8 @@
 import json
+from pathlib import Path
+import shutil
 import subprocess
+import sys
 import zipfile
 
 import pytest
@@ -176,3 +179,78 @@ def test_smoke_rejects_a_portable_drop_missing_the_local_training_template(proje
     monkeypatch.setattr(release.subprocess, "run", lambda *args, **kwargs: pytest.fail("Missing assets must fail before launch"))
     with pytest.raises(ValueError, match="Missing local training model-card template"):
         release.smoke(project / "dist" / "DOSBox Voice", "1.2.3")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Installer process handling requires Windows")
+@pytest.mark.parametrize("mode", ["success", "failure", "timeout", "heartbeat"])
+def test_installer_process_wait_reports_exit_and_terminates_timeouts(tmp_path, mode):
+    powershell = shutil.which("pwsh") or shutil.which("powershell.exe")
+    if not powershell:
+        pytest.skip("PowerShell is required")
+    child = tmp_path / "fake installer.py"
+    child.write_text(
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[1]).write_text('installer diagnostic sentinel')\n"
+        "Path(sys.argv[2]).write_text(str(os.getpid()))\n"
+        "if sys.argv[3] == 'timeout': time.sleep(60)\n"
+        "if sys.argv[3] == 'heartbeat': time.sleep(16)\n"
+        "sys.exit(7 if sys.argv[3] == 'failure' else 0)\n"
+    )
+    harness = tmp_path / "check installer.ps1"
+    harness.write_text(r'''
+param($Source, $Executable, $Child, $Log, $PidFile, $Mode)
+$ErrorActionPreference = "Stop"
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Source, [ref]$null, [ref]$parseErrors)
+if ($parseErrors) { throw ($parseErrors | Out-String) }
+$definition = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq "Invoke-InstallerProcess"
+}, $true)
+if (-not $definition) { throw "Missing bounded installer process helper" }
+. ([scriptblock]::Create($definition.Extent.Text))
+$code = 0
+try {
+    $limit = if ($Mode -eq "timeout") { 2 } elseif ($Mode -eq "heartbeat") { 25 } else { 10 }
+    Invoke-InstallerProcess -Phase "test installer" -FilePath $Executable -LogPath $Log `
+        -Arguments @("`"$Child`"", "`"$Log`"", "`"$PidFile`"", $Mode) -TimeoutSeconds $limit
+} catch {
+    Write-Host $_
+    $code = 1
+}
+if (Test-Path -LiteralPath $PidFile) {
+    $childId = [int](Get-Content -LiteralPath $PidFile)
+    if (Get-Process -Id $childId -ErrorAction SilentlyContinue) {
+        Stop-Process -Id $childId -ErrorAction Stop
+        throw "Installer child is still running"
+    }
+}
+exit $code
+''')
+    result = subprocess.run(
+        [
+            powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(harness),
+            "-Source", str(Path(__file__).resolve().parents[1] / "scripts" / "test-installer.ps1"),
+            "-Executable", sys.executable, "-Child", str(child),
+            "-Log", str(tmp_path / "installer log.txt"),
+            "-PidFile", str(tmp_path / "child pid.txt"), "-Mode", mode,
+        ],
+        capture_output=True, text=True, timeout=40,
+    )
+    output = result.stdout + result.stderr
+    assert "Installer child is still running" not in output
+    assert "Starting test installer" in output
+    if mode in {"success", "heartbeat"}:
+        assert result.returncode == 0, output
+        assert "Completed test installer" in output
+        if mode == "heartbeat":
+            assert output.index("Waiting for test installer") < output.index("Completed test installer")
+    else:
+        assert result.returncode != 0, output
+        expected_error = "timed out after 2s" if mode == "timeout" else "exit code 7"
+        assert expected_error in output
+        assert "installer diagnostic sentinel" in output
+        assert "Completed test installer" not in output
