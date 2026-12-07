@@ -10,6 +10,49 @@ if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_ENVIRONMENT -ne "github-hoste
 }
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
+$diagnostics = Join-Path (Get-Location).Path "build\installer-test"
+New-Item -ItemType Directory -Force -Path $diagnostics | Out-Null
+function Invoke-InstallerProcess {
+    param(
+        [string]$Phase,
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$LogPath,
+        [ValidateRange(1, 3600)][int]$TimeoutSeconds = 300
+    )
+    Write-Host "[$(Get-Date -Format o)] Starting $Phase (timeout ${TimeoutSeconds}s). Log: $LogPath"
+    $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        while (-not $process.HasExited) {
+            $remaining = $TimeoutSeconds * 1000 - $timer.ElapsedMilliseconds
+            if ($remaining -le 0) {
+                throw "$Phase timed out after ${TimeoutSeconds}s (PID $($process.Id))."
+            }
+            if (-not $process.WaitForExit([int][Math]::Min(15000, $remaining))) {
+                Write-Host "[$(Get-Date -Format o)] Waiting for $Phase (PID $($process.Id), $([int]$timer.Elapsed.TotalSeconds)s elapsed)."
+            }
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "$Phase failed with exit code $($process.ExitCode)."
+        }
+        Write-Host "[$(Get-Date -Format o)] Completed $Phase in $([int]$timer.Elapsed.TotalSeconds)s."
+    } catch {
+        if (-not $process.HasExited) {
+            Stop-Process -Id $process.Id -ErrorAction Stop
+            if (-not $process.WaitForExit(15000)) {
+                throw "$Phase timed out and PID $($process.Id) did not exit after termination. Log: $LogPath"
+            }
+        }
+        if (Test-Path -LiteralPath $LogPath) {
+            Write-Host "Last 60 lines of ${LogPath}:"
+            Get-Content -LiteralPath $LogPath -Tail 60 | Out-Host
+        }
+        throw
+    } finally {
+        $process.Dispose()
+    }
+}
 $app = Join-Path $env:LOCALAPPDATA "Programs\DOSBox Voice"
 $group = Join-Path ([Environment]::GetFolderPath("Programs")) "DOSBox Voice"
 $desktop = Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "DOSBox Voice.lnk"
@@ -36,8 +79,12 @@ function Assert-UserData {
     }
 }
 foreach ($pass in 1..2) {
-    $process = Start-Process -FilePath $Setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=desktopicon" -Wait -PassThru
-    if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
+    $phase = if ($pass -eq 1) { "initial installation" } else { "reinstall/upgrade" }
+    $log = Join-Path $diagnostics "install-$pass.log"
+    Invoke-InstallerProcess -Phase $phase -FilePath $Setup -LogPath $log -Arguments @(
+        "/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=desktopicon", "/LOG=`"$log`""
+    )
+    Write-Host "[$(Get-Date -Format o)] Checking installed version and shortcuts after $phase."
     if ((Get-ItemProperty -LiteralPath $registry).DisplayVersion -ne $Version) {
         throw "Installed version does not match the release."
     }
@@ -49,12 +96,17 @@ foreach ($pass in 1..2) {
             throw "Shortcut does not target the stable installed location: $shortcut"
         }
     }
-    & $Python -c "import sys; from pathlib import Path; from scripts.release import smoke; smoke(Path(sys.argv[1]), sys.argv[2])" $app $Version
+    Write-Host "[$(Get-Date -Format o)] Starting installed offline smoke checks after $phase."
+    & $Python -u -c "import sys; from pathlib import Path; from scripts.release import smoke; smoke(Path(sys.argv[1]), sys.argv[2])" $app $Version
     if ($LASTEXITCODE) { throw "Installed application smoke checks failed." }
     Assert-UserData
+    Write-Host "[$(Get-Date -Format o)] Completed installed checks and user-data verification after $phase."
 }
-$process = Start-Process -FilePath (Join-Path $app "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
-if ($process.ExitCode -ne 0) { throw "Uninstaller failed with exit code $($process.ExitCode)." }
+$log = Join-Path $diagnostics "uninstall.log"
+Invoke-InstallerProcess -Phase "uninstallation" -FilePath (Join-Path $app "unins000.exe") -LogPath $log -Arguments @(
+    "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=`"$log`""
+)
+Write-Host "[$(Get-Date -Format o)] Checking application removal and user-data retention."
 if ((Test-Path -LiteralPath (Join-Path $app "DOSBox Voice.exe")) -or
     (Test-Path -LiteralPath $group) -or (Test-Path -LiteralPath $desktop) -or
     (Test-Path -LiteralPath $registry)) {
